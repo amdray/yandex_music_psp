@@ -17,6 +17,7 @@
 #include "ui/ui_draw.h"
 #include "ui/ui_common.h"
 #include "ui/ui_glow_bg.h"
+#include "ui/ui_screen_waves.h"
 #include "ui/ui_screens.h"
 
 #define CAROUSEL_MAX_CARDS 8
@@ -238,6 +239,25 @@ void carousel_input(AppState *state, const InputState *input)
                 s_scroll = s_selected - CAROUSEL_VISIBLE + 1;
             }
         }
+    }
+    if (input->pressed & PSP_CTRL_TRIANGLE) {
+        if (s_selected == 0 && state && state->now_playing_track.id[0]) {
+            char seedbuf[64];
+            char titlebuf[96];
+            snprintf(seedbuf, sizeof(seedbuf), "track:%s",
+                     state->now_playing_track.id);
+            snprintf(titlebuf, sizeof(titlebuf), "%.44s - %.44s",
+                     state->now_playing_track.artist[0]
+                         ? state->now_playing_track.artist : "Track",
+                     state->now_playing_track.title);
+            ui_screen_waves_toggle_favorite(seedbuf, titlebuf);
+        } else if (s_selected > 0 && s_selected - 1 < s_count) {
+            WaveCarouselItem *c = &s_cards[s_selected - 1];
+            if (c->seed_count > 0 && c->seeds[0][0]) {
+                ui_screen_waves_toggle_favorite(c->seeds[0], c->name);
+            }
+        }
+        return;
     }
     if (input->pressed & PSP_CTRL_CROSS) {
         if (s_selected == 0) {

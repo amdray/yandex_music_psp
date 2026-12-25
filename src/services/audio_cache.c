@@ -17,6 +17,7 @@
 #include "services/audio_storage.h"
 #include "services/cover_manager.h"
 #include "services/ym_api.h"
+#include "services/ym_uncensored.h"
 #include "services/download_settings.h"
 #include "services/mp4_track.h"
 #include <mbedtls/aes.h>
@@ -350,20 +351,45 @@ static int flac_probe_streaminfo(const unsigned char *p, int len,
     return 1;
 }
 
+static int ac_flac_rate_supported(int rate)
+{
+    return rate == 44100 || rate == 48000 || rate == 32000 ||
+           rate == 24000 || rate == 22050 || rate == 16000 ||
+           rate == 88200 || rate == 96000 ||
+           rate == 176400 || rate == 192000;
+}
+
+static int ac_probe_is_mp3(const unsigned char *p, int len)
+{
+    int i, lim;
+    if (!p || len < 4) return 0;
+    if (memcmp(p, "ID3", 3) == 0) return 1;
+    lim = len < 256 ? len - 2 : 254;
+    for (i = 0; i < lim; i++) {
+        if (p[i] == 0xFF && (p[i + 1] & 0xE0) == 0xE0 &&
+            (p[i + 1] & 0x06) == 0x02 && (p[i + 2] & 0xF0) != 0xF0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 typedef struct {
     int is_raw_flac; /* поток начинается с "fLaC" */
     int is_mp4;      /* поток распознан как MP4 (flac-mp4 / aac-mp4) */
+    int is_mp3;      /* поток распознан как MP3 (ID3 / MPEG Layer III) */
     Mp4ProbeInfo mp4;
 } AcProbeResult;
 
-/* Скачивает префикс url в RAM и определяет формат/кодек. 0 = распознано. */
-static YmStatus ac_probe_stream(AcSlot *slot, const char *url, const char *token,
-                           AcProbeResult *out)
+/* Скачивает префикс url в RAM, при encraw расшифровывает AES-128-CTR (blk=0)
+ * и определяет формат/кодек. YM_OK = распознано. */
+static YmStatus ac_probe_stream(AcSlot *slot, const YmDownloadVariant *variant,
+                                const char *token, AcProbeResult *out)
 {
     AcProbeCtx *p;
     int rc;
 
-    if (!slot || !url || !token || !out) return YM_ERR_PARSE;
+    if (!slot || !variant || !variant->url[0] || !out) return YM_ERR_PARSE;
     memset(out, 0, sizeof(*out));
     /* Проба живёт только внутри вызова: два слота качают одновременно,
      * общий статический буфер давал гонку. */
@@ -372,7 +398,10 @@ static YmStatus ac_probe_stream(AcSlot *slot, const char *url, const char *token
     p->slot = slot;
 
     rc = http_stream(&(HttpRequest){
-                            .method = HTTP_GET, .url = url, .token = token,
+                            .method = HTTP_GET,
+                            .url = variant->url,
+                            .token = variant->is_uncensored ? NULL : token,
+                            .no_client_header = variant->is_uncensored ? 1 : 0,
                             .identity_encoding = 1,
                             .range_enabled = 1,
                             .range_start = 0,
@@ -389,6 +418,23 @@ static YmStatus ac_probe_stream(AcSlot *slot, const char *url, const char *token
         free(p);
         return YM_ERR_CANCELLED;
     }
+    if (p->len <= 0) {
+        free(p);
+        return YM_ERR_UNSUPPORTED;
+    }
+    if (variant->encrypted) {
+        mbedtls_aes_context aes;
+        unsigned char nonce[16];
+        unsigned char stream_blk[16];
+        size_t nc_off = 0;
+        memset(nonce, 0, sizeof(nonce));
+        mbedtls_aes_init(&aes);
+        if (mbedtls_aes_setkey_enc(&aes, variant->aes_key, 128) == 0) {
+            mbedtls_aes_crypt_ctr(&aes, (size_t)p->len, &nc_off,
+                                  nonce, stream_blk, p->buf, p->buf);
+        }
+        mbedtls_aes_free(&aes);
+    }
     if (p->len >= 4 && memcmp(p->buf, "fLaC", 4) == 0) {
         out->is_raw_flac = flac_probe_streaminfo(p->buf, p->len,
                                                  &out->mp4.rate,
@@ -399,6 +445,11 @@ static YmStatus ac_probe_stream(AcSlot *slot, const char *url, const char *token
     if (mp4_probe_buffer(p->buf, p->len, &out->mp4) == 0 &&
         out->mp4.kind != MP4_PROBE_NONE) {
         out->is_mp4 = 1;
+        free(p);
+        return YM_OK;
+    }
+    if (ac_probe_is_mp3(p->buf, p->len)) {
+        out->is_mp3 = 1;
         free(p);
         return YM_OK;
     }
@@ -792,7 +843,7 @@ static int run_file_job(AcSlot *slot, const AcJob *job,
             return 0;
         }
 
-        ym_status = refresh_variant
+        ym_status = (refresh_variant && !variant->is_uncensored)
             ? ac_fetch_variant((YmApiContext *)api_ctx, job->track.id, codec,
                                 quality, variant) : YM_OK;
         refresh_variant = 1;
@@ -890,6 +941,9 @@ static int run_file_job(AcSlot *slot, const AcJob *job,
             slot_set_status(slot, AUDIO_CACHE_ERROR, job->track.id, NULL, -1);
             return -1;
         }
+        if (s_mutex_initialized) sceKernelLockLwMutex(&s_status_mutex, 1, NULL);
+        slot->status.is_uncensored = variant->is_uncensored ? 1 : 0;
+        if (s_mutex_initialized) sceKernelUnlockLwMutex(&s_status_mutex, 1);
         slot_set_source(slot, AUDIO_CACHE_DOWNLOADING, job->track.id,
                         dl_path, base_size, base_size,
                         variant->bitrate_kbps, 0,
@@ -901,7 +955,8 @@ static int run_file_job(AcSlot *slot, const AcJob *job,
 
         rc_dl = http_stream(&(HttpRequest){
                                 .method = HTTP_GET, .url = variant->url,
-                                .token = api_ctx->oauth_token,
+                                .token = variant->is_uncensored ? NULL : api_ctx->oauth_token,
+                                .no_client_header = variant->is_uncensored ? 1 : 0,
                                 .identity_encoding = 1,
                                 .range_enabled = base_size > 0,
                                 .range_start = (int)base_size,
@@ -1041,6 +1096,51 @@ static int ac_try_cached(AcSlot *slot, const AcJob *job, AudioQuality required,
     return 0;
 }
 
+static int ac_build_uncensored_path(const char *track_id, const char *extension,
+                                    AudioQuality quality, char *out, size_t out_size)
+{
+    const char *qname = audio_quality_name(quality);
+    int n;
+    if (!track_id || !track_id[0] || !extension || !out || out_size == 0) return -1;
+    if (!qname) qname = "hq";
+    n = snprintf(out, out_size, "cache_music/%s.u.%s.%s", track_id, qname, extension);
+    if (n < 0 || (size_t)n >= out_size) {
+        out[0] = '\0';
+        return -1;
+    }
+    return 0;
+}
+
+static int ac_try_cached_uncensored(AcSlot *slot, const AcJob *job,
+                                    char *path, size_t capacity)
+{
+    int quality;
+    size_t representation;
+    for (quality = AUDIO_QUALITY_LOSSLESS; quality >= AUDIO_QUALITY_LQ; quality--) {
+        for (representation = 0; representation < sizeof(kCacheExtensions) / sizeof(kCacheExtensions[0]); representation++) {
+            SceIoStat st;
+            const char *ext = kCacheExtensions[representation];
+            if (ac_build_uncensored_path(job->track.id, ext, (AudioQuality)quality, path, capacity) != 0) {
+                continue;
+            }
+            memset(&st, 0, sizeof(st));
+            if (fs_getstat(path, &st) != 0 || st.st_size <= 0) continue;
+            if (strcmp(ext, "aac") == 0 && !ac_mp4_file_complete(path, "aac")) continue;
+            if (strcmp(ext, "mp4") == 0 && !ac_mp4_file_complete(path, "flac")) continue;
+            if (slot->job_cancel || s_shutdown) return 0;
+            if (s_mutex_initialized) sceKernelLockLwMutex(&s_status_mutex, 1, NULL);
+            slot->status.is_uncensored = 1;
+            if (s_mutex_initialized) sceKernelUnlockLwMutex(&s_status_mutex, 1);
+            logLine("ac: lyudskoe cache hit slot=%d '%s'\n", slot->slot_id, path);
+            slot_set_source(slot, AUDIO_CACHE_READY, job->track.id, path,
+                            (int64_t)st.st_size, (int64_t)st.st_size, 0, 1, 1, 0,
+                            (AudioQuality)quality, 1);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static YmStatus ac_prepare_variant(AcSlot *slot, const AcJob *job,
                                    YmApiContext *ctx, DownloadCodec codec,
                                    const YmDownloadVariant *variant,
@@ -1050,7 +1150,7 @@ static YmStatus ac_prepare_variant(AcSlot *slot, const AcJob *job,
     const char *extension = download_codec_name(codec);
     if (codec != DOWNLOAD_CODEC_MP3) {
         AcProbeResult probe;
-        status = ac_probe_stream(slot, variant->url, ctx->oauth_token, &probe);
+        status = ac_probe_stream(slot, variant, ctx->oauth_token, &probe);
         if (slot->job_cancel || s_shutdown) return YM_ERR_CANCELLED;
         if (status != YM_OK) return status;
         if (codec == DOWNLOAD_CODEC_AAC) {
@@ -1060,15 +1160,139 @@ static YmStatus ac_prepare_variant(AcSlot *slot, const AcJob *job,
         } else {
             int kind_ok = probe.is_raw_flac ||
                           (probe.is_mp4 && probe.mp4.kind == MP4_PROBE_FLAC);
-            if (!kind_ok || probe.mp4.rate != 44100 || probe.mp4.ch != 2 ||
-                probe.mp4.bps < 16 || probe.mp4.bps > 32) {
+            if (!kind_ok || !ac_flac_rate_supported(probe.mp4.rate) ||
+                (probe.mp4.ch != 1 && probe.mp4.ch != 2) ||
+                probe.mp4.bps < 8 || probe.mp4.bps > 32) {
+                logLine("ac: flac probe unsupported kind=%d rate=%d ch=%d bps=%d\n",
+                        kind_ok, probe.mp4.rate, probe.mp4.ch, probe.mp4.bps);
                 return YM_ERR_UNSUPPORTED;
             }
             extension = probe.is_mp4 ? "mp4" : "flac";
         }
     }
+    if (variant->is_uncensored) {
+        return ac_build_uncensored_path(job->track.id, extension, variant->quality, path, capacity) == 0
+            ? YM_OK : YM_ERR_PARSE;
+    }
     return audio_storage_build_path(job->track.id, extension, variant->quality, path, capacity) == 0
         ? YM_OK : YM_ERR_PARSE;
+}
+
+/* Try resolving & downloading an uncensored («ЛЮДСКОЕ») version via mirrors.
+ * Returns 1 if handled (success or cancel), 0 to fall back to standard Yandex API. */
+static int ac_try_uncensored_mirrors(AcSlot *slot, AcJob *job,
+                                     const YmApiContext *api_ctx,
+                                     char *path, size_t path_cap)
+{
+    char (*mirrors)[1024] = NULL;
+    YmDownloadVariant *v = NULL;
+    int mirror_count;
+    int m;
+    int handled = 0;
+
+    if (!ym_uncensored_enabled() || !ym_uncensored_has_track(job->track.id)) {
+        return 0;
+    }
+    if (ac_try_cached_uncensored(slot, job, path, path_cap) > 0) {
+        return 1;
+    }
+    if (slot->job_cancel || s_shutdown) return 0;
+
+    mirrors = (char (*)[1024])malloc(8 * 1024);
+    v = (YmDownloadVariant *)malloc(sizeof(*v));
+    if (!mirrors || !v) {
+        free(mirrors);
+        free(v);
+        return 0;
+    }
+
+    mirror_count = ym_uncensored_get_mirrors(job->track.id, mirrors, 8);
+    if (mirror_count <= 0) goto out;
+
+    logLine("ac: lyudskoe uncensored lookup track='%s' mirrors=%d\n",
+            job->track.id, mirror_count);
+
+    for (m = 0; m < mirror_count; m++) {
+        AcProbeResult probe;
+        YmStatus st;
+        DownloadCodec det_codec = DOWNLOAD_CODEC_MP3;
+        const char *ext = "mp3";
+
+        if (slot->job_cancel || s_shutdown) goto out;
+        memset(v, 0, sizeof(*v));
+        memcpy(v->url, mirrors[m], sizeof(v->url));
+        v->url[sizeof(v->url) - 1] = '\0';
+        snprintf(v->transport, sizeof(v->transport), "raw");
+        v->is_uncensored = 1;
+        v->quality = AUDIO_QUALITY_HQ;
+
+        st = ac_probe_stream(slot, v, NULL, &probe);
+        if (st == YM_ERR_NETWORK && !slot->job_cancel && !s_shutdown) {
+            logLine("ac: lyudskoe mirror #%d transient network err, retrying once: %s\n",
+                    m + 1, v->url);
+            sceKernelDelayThread(350 * 1000);
+            if (!slot->job_cancel && !s_shutdown) {
+                st = ac_probe_stream(slot, v, NULL, &probe);
+            }
+        }
+        if (st == YM_ERR_CANCELLED || slot->job_cancel || s_shutdown) goto out;
+        if (st != YM_OK) {
+            logLine("ac: lyudskoe mirror #%d probe failed st=%d url=%s\n",
+                    m + 1, st, v->url);
+            continue;
+        }
+        if (probe.is_raw_flac || (probe.is_mp4 && probe.mp4.kind == MP4_PROBE_FLAC)) {
+            if (!ac_flac_rate_supported(probe.mp4.rate) ||
+                (probe.mp4.ch != 1 && probe.mp4.ch != 2) ||
+                probe.mp4.bps < 8 || probe.mp4.bps > 32) {
+                continue;
+            }
+            det_codec = DOWNLOAD_CODEC_FLAC;
+            ext = probe.is_mp4 ? "mp4" : "flac";
+            snprintf(v->codec, sizeof(v->codec), "%s", probe.is_mp4 ? "flac-mp4" : "flac");
+            v->quality = AUDIO_QUALITY_LOSSLESS;
+        } else if (probe.is_mp4 && probe.mp4.kind == MP4_PROBE_AAC) {
+            det_codec = DOWNLOAD_CODEC_AAC;
+            ext = "aac";
+            snprintf(v->codec, sizeof(v->codec), "aac-mp4");
+            v->quality = AUDIO_QUALITY_HQ;
+        } else if (probe.is_mp3) {
+            det_codec = DOWNLOAD_CODEC_MP3;
+            ext = "mp3";
+            snprintf(v->codec, sizeof(v->codec), "mp3");
+            v->quality = AUDIO_QUALITY_HQ;
+            v->bitrate_kbps = 320;
+        } else {
+            continue;
+        }
+
+        if (ac_build_uncensored_path(job->track.id, ext, v->quality, path, path_cap) != 0) {
+            continue;
+        }
+        logLine("ac: lyudskoe mirror #%d OK track='%s' codec=%s ext=%s\n",
+                m + 1, job->track.id, v->codec, ext);
+        if (s_mutex_initialized) sceKernelLockLwMutex(&s_status_mutex, 1, NULL);
+        slot->status.bitrate_kbps = v->bitrate_kbps;
+        slot->status.is_uncensored = 1;
+        if (s_mutex_initialized) sceKernelUnlockLwMutex(&s_status_mutex, 1);
+        cover_manager_resume_network(&job->network_pause_held);
+        if (slot->job_cancel || s_shutdown) goto out;
+        if (run_file_job(slot, job, api_ctx, det_codec,
+                         audio_quality_name(v->quality), v, path) == 0) {
+            handled = 1;
+            goto out;
+        }
+        if (slot->job_cancel || s_shutdown) {
+            handled = 1;
+            goto out;
+        }
+    }
+    logLine("ac: lyudskoe mirrors exhausted track='%s', falling back to Yandex\n",
+            job->track.id);
+out:
+    free(mirrors);
+    free(v);
+    return handled;
 }
 
 static int run_download_job(AcSlot *slot, AcJob *job)
@@ -1083,16 +1307,70 @@ static int run_download_job(AcSlot *slot, AcJob *job)
     int remove_rc;
     char path[AUDIO_STORAGE_PATH_CAPACITY];
 
-    logLine("ac: worker started slot=%d track_id='%s' codec=%s quality=%s\n",
+    logLine("ac: worker started slot=%d track_id='%s' codec=%s quality=%s uncensored=%d\n",
             slot->slot_id, job->track.id,
-            download_codec_name(settings.codec), quality);
+            download_codec_name(settings.codec), quality,
+            ym_uncensored_enabled());
+    if (s_mutex_initialized) sceKernelLockLwMutex(&s_status_mutex, 1, NULL);
+    slot->status.is_uncensored = 0;
+    if (s_mutex_initialized) sceKernelUnlockLwMutex(&s_status_mutex, 1);
     if (slot->job_cancel || s_shutdown) goto cancelled;
-    if (job->token[0] == '\0') {
+    if (job->token[0] == '\0' && !ym_uncensored_has_api_server() &&
+        !(ym_uncensored_enabled() && ym_uncensored_has_track(job->track.id))) {
         slot_set_status(slot, AUDIO_CACHE_ERROR, job->track.id, NULL, -1);
         return -1;
     }
     api_ctx.oauth_token = job->token;
     api_ctx.timeout_ms = 0;
+
+    /* 0. Optional lyudskoe-api server mode (config/lyudskoe.cfg -> api_url=...) */
+    if (ym_uncensored_has_api_server()) {
+        YmDownloadVariant api_var;
+        YmStatus api_st = ym_uncensored_resolve_api(job->track.id, job->token,
+                                                    settings, &api_var);
+        if (api_st == YM_ERR_CANCELLED || slot->job_cancel || s_shutdown) goto cancelled;
+        if (api_st == YM_OK) {
+            AcProbeResult probe;
+            YmStatus pst = ac_probe_stream(slot, &api_var, job->token, &probe);
+            if (pst == YM_ERR_CANCELLED || slot->job_cancel || s_shutdown) goto cancelled;
+            if (pst == YM_OK) {
+                DownloadCodec dc = DOWNLOAD_CODEC_MP3;
+                const char *ext = "mp3";
+                if (probe.is_raw_flac || (probe.is_mp4 && probe.mp4.kind == MP4_PROBE_FLAC)) {
+                    if (ac_flac_rate_supported(probe.mp4.rate) &&
+                        (probe.mp4.ch == 1 || probe.mp4.ch == 2)) {
+                        dc = DOWNLOAD_CODEC_FLAC;
+                        ext = probe.is_mp4 ? "mp4" : "flac";
+                    }
+                } else if (probe.is_mp4 && probe.mp4.kind == MP4_PROBE_AAC) {
+                    dc = DOWNLOAD_CODEC_AAC;
+                    ext = "aac";
+                }
+                if ((api_var.is_uncensored
+                        ? ac_build_uncensored_path(job->track.id, ext, api_var.quality, path, sizeof(path))
+                        : audio_storage_build_path(job->track.id, ext, api_var.quality, path, sizeof(path))) == 0) {
+                    if (s_mutex_initialized) sceKernelLockLwMutex(&s_status_mutex, 1, NULL);
+                    slot->status.bitrate_kbps = api_var.bitrate_kbps;
+                    slot->status.is_uncensored = api_var.is_uncensored ? 1 : 0;
+                    if (s_mutex_initialized) sceKernelUnlockLwMutex(&s_status_mutex, 1);
+                    cover_manager_resume_network(&job->network_pause_held);
+                    if (slot->job_cancel || s_shutdown) goto cancelled;
+                    if (run_file_job(slot, job, &api_ctx, dc,
+                                     audio_quality_name(api_var.quality),
+                                     &api_var, path) == 0) {
+                        return 0;
+                    }
+                    if (slot->job_cancel || s_shutdown) goto cancelled;
+                }
+            }
+        }
+    }
+
+    /* 1. Autonomous «ЛЮДСКОЕ» anti-censorship catalog lookup on PSP */
+    if (ac_try_uncensored_mirrors(slot, job, &api_ctx, path, sizeof(path))) {
+        if (slot->job_cancel || s_shutdown) goto cancelled;
+        return 0;
+    }
 
     cached = ac_try_cached(slot, job, required, path, sizeof(path));
     if (slot->job_cancel || s_shutdown) goto cancelled;
@@ -1708,6 +1986,7 @@ int audio_cache_get_source(const char *track_id, AudioSourceSnapshot *out)
     out->bitrate_kbps = slot->status.bitrate_kbps;
     out->complete = slot->status.complete;
     out->progressive = slot->status.progressive;
+    out->is_uncensored = slot->status.is_uncensored;
     out->error_code = slot->status.error_code;
 
     slot->status.source_ref_count++;

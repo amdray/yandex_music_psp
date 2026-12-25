@@ -51,6 +51,7 @@ typedef enum SplashState {
 typedef struct SplashFlow {
     const char *status;
     int ready;
+    int login_requested;
     int playback_resume_requested;
     unsigned int wave_request_id;
     int restore_position_ms;
@@ -88,6 +89,8 @@ void splash_flow_init(SplashFlow *flow);
 void splash_flow_tick(SplashFlow *flow, AppState *app);
 int splash_flow_has_error(const SplashFlow *flow);
 void splash_flow_retry(SplashFlow *flow);
+void splash_flow_open_login(SplashFlow *flow);
+void splash_flow_enter_offline(SplashFlow *flow, AppState *app);
 int splash_flow_quiesce(SplashFlow *flow);
 void splash_flow_release_image(SplashFlow *flow);
 

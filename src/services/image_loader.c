@@ -110,7 +110,8 @@ static int read_file_to_buffer_from_fd(SceUID fd, u8 **out_buf, size_t *out_size
     return 0;
 }
 
-static int load_jpeg_rgba(SceUID fd, const char *path, void **out_data, int *out_w, int *out_h, int *out_stride_bytes)
+static int load_jpeg_rgba_mem(const u8 *jpeg_data, size_t jpeg_size, const char *label,
+                              void **out_data, int *out_w, int *out_h, int *out_stride_bytes)
 {
     JpegDecodeContext *ctx;
     int width;
@@ -121,7 +122,7 @@ static int load_jpeg_rgba(SceUID fd, const char *path, void **out_data, int *out
     size_t rgba_size;
     size_t row_stride;
 
-    if (fd < 0) {
+    if (!jpeg_data || jpeg_size < 2) {
         return IMAGE_ERR_ARGUMENT;
     }
 
@@ -131,18 +132,7 @@ static int load_jpeg_rgba(SceUID fd, const char *path, void **out_data, int *out
         return IMAGE_ERR_NO_MEMORY;
     }
     ctx->result = IMAGE_ERR_DECODE;
-
-    // Reset to beginning (header was already read)
-    if (fs_lseek(fd, 0, PSP_SEEK_SET) < 0) {
-        ctx->result = IMAGE_ERR_IO;
-        goto cleanup;
-    }
-
-    ctx->result = read_file_to_buffer_from_fd(fd, &ctx->jpeg_buf, &ctx->jpeg_size);
-    if (ctx->result != IMAGE_OK) {
-        goto cleanup;
-    }
-    ctx->result = IMAGE_ERR_DECODE;
+    ctx->jpeg_size = jpeg_size;
 
     ctx->cinfo.err = jpeg_std_error(&ctx->error.pub);
     ctx->error.pub.error_exit = jpeg_error_exit;
@@ -150,20 +140,20 @@ static int load_jpeg_rgba(SceUID fd, const char *path, void **out_data, int *out
     if (setjmp(ctx->error.setjmp_buffer)) {
         ctx->result = ctx->error.pub.msg_code == JERR_OUT_OF_MEMORY
                           ? IMAGE_ERR_NO_MEMORY : IMAGE_ERR_DECODE;
-        if (ctx->jpeg_size >= 8) {
-            if (ctx->jpeg_buf[0] == 0x89 && ctx->jpeg_buf[1] == 0x50 &&
-                ctx->jpeg_buf[2] == 0x4E && ctx->jpeg_buf[3] == 0x47) {
-                logLine("image: jpeg decode error - file is PNG, not JPEG (file='%s')\n", path);
-            } else if (ctx->jpeg_buf[0] != 0xFF || ctx->jpeg_buf[1] != 0xD8) {
-                logLine("image: jpeg decode error - invalid signature (file='%s', got %02X %02X)\n",
-                        path, ctx->jpeg_buf[0], ctx->jpeg_buf[1]);
+        if (jpeg_size >= 8) {
+            if (jpeg_data[0] == 0x89 && jpeg_data[1] == 0x50 &&
+                jpeg_data[2] == 0x4E && jpeg_data[3] == 0x47) {
+                logLine("image: jpeg decode error - file is PNG, not JPEG (src='%s')\n", label);
+            } else if (jpeg_data[0] != 0xFF || jpeg_data[1] != 0xD8) {
+                logLine("image: jpeg decode error - invalid signature (src='%s', got %02X %02X)\n",
+                        label, jpeg_data[0], jpeg_data[1]);
             } else {
-                logLine("image: jpeg decode error (file='%s', size=%zu, reason='%s')\n",
-                        path, ctx->jpeg_size, ctx->error.message);
+                logLine("image: jpeg decode error (src='%s', size=%zu, reason='%s')\n",
+                        label, jpeg_size, ctx->error.message);
             }
         } else {
-            logLine("image: jpeg decode error (file='%s', size=%zu, reason='%s')\n",
-                    path, ctx->jpeg_size, ctx->error.message);
+            logLine("image: jpeg decode error (src='%s', size=%zu, reason='%s')\n",
+                    label, jpeg_size, ctx->error.message);
         }
         goto cleanup;
     }
@@ -173,7 +163,7 @@ static int load_jpeg_rgba(SceUID fd, const char *path, void **out_data, int *out
      * so destroy is valid for a partially-created decoder after longjmp. */
     ctx->create_started = 1;
     jpeg_create_decompress(&ctx->cinfo);
-    jpeg_mem_src(&ctx->cinfo, ctx->jpeg_buf, ctx->jpeg_size);
+    jpeg_mem_src(&ctx->cinfo, jpeg_data, jpeg_size);
     if (jpeg_read_header(&ctx->cinfo, TRUE) != JPEG_HEADER_OK) {
         logLine("image: jpeg header failed\n");
         goto cleanup;
@@ -273,8 +263,37 @@ cleanup:
     return jpeg_decode_context_cleanup(ctx);
 }
 
+static int load_jpeg_rgba(SceUID fd, const char *path, void **out_data, int *out_w, int *out_h, int *out_stride_bytes)
+{
+    u8 *jpeg_buf = NULL;
+    size_t jpeg_size = 0;
+    int rc;
+
+    if (fd < 0) {
+        return IMAGE_ERR_ARGUMENT;
+    }
+
+    // Reset to beginning (header was already read)
+    if (fs_lseek(fd, 0, PSP_SEEK_SET) < 0) {
+        return IMAGE_ERR_IO;
+    }
+
+    rc = read_file_to_buffer_from_fd(fd, &jpeg_buf, &jpeg_size);
+    if (rc != IMAGE_OK) {
+        return rc;
+    }
+
+    rc = load_jpeg_rgba_mem(jpeg_buf, jpeg_size, path ? path : "<file>",
+                            out_data, out_w, out_h, out_stride_bytes);
+    free(jpeg_buf);
+    return rc;
+}
+
 typedef struct {
     SceUID fd;
+    const u8 *mem_buf;
+    size_t mem_size;
+    size_t mem_pos;
     volatile int *result;
 } PngReadContext;
 
@@ -297,7 +316,15 @@ static void image_png_free(png_structp png_ptr, png_voidp memory)
 static void png_read_fn(png_structp png_ptr, png_bytep data, png_size_t length)
 {
     PngReadContext *context = png_get_io_ptr(png_ptr);
-    if (context->fd >= 0) {
+    if (context->mem_buf) {
+        if (length > context->mem_size - context->mem_pos) {
+            *context->result = IMAGE_ERR_INVALID_DATA;
+            png_error(png_ptr, "Memory EOF");
+            return;
+        }
+        memcpy(data, context->mem_buf + context->mem_pos, (size_t)length);
+        context->mem_pos += (size_t)length;
+    } else if (context->fd >= 0) {
         int read_size = fs_read(context->fd, data, (size_t)length);
         if (read_size != (int)length) {
             *context->result = IMAGE_ERR_IO;
@@ -306,29 +333,11 @@ static void png_read_fn(png_structp png_ptr, png_bytep data, png_size_t length)
     }
 }
 
-static int load_png_rgba(SceUID fd, const char *path, void **out_data, int *out_w, int *out_h, int *out_stride_bytes)
+static int load_png_rgba_common(PngReadContext *context, volatile int *result_ptr,
+                                void **out_data, int *out_w, int *out_h, int *out_stride_bytes)
 {
-    (void)path;  // Unused, kept for consistency with load_jpeg_rgba signature
-    if (fd < 0) {
-        return IMAGE_ERR_ARGUMENT;
-    }
-
-    // Reset to beginning (header was already read)
-    if (fs_lseek(fd, 0, PSP_SEEK_SET) < 0) return IMAGE_ERR_IO;
-
-    // Read PNG signature (8 bytes) - already read in detect, but verify
-    u8 sig[8];
-    int read_size = fs_read(fd, sig, 8);
-    if (read_size != 8) return IMAGE_ERR_IO;
-    if (!png_check_sig(sig, 8)) {
-        logLine("image: png invalid signature\n");
-        return IMAGE_ERR_INVALID_DATA;
-    }
-
-    volatile int result = IMAGE_ERR_DECODE;
-    PngReadContext context = {fd, &result};
     png_structp png_ptr = png_create_read_struct_2(PNG_LIBPNG_VER_STRING,
-        NULL, NULL, NULL, (void *)&result, image_png_malloc, image_png_free);
+        NULL, NULL, NULL, (void *)result_ptr, image_png_malloc, image_png_free);
     if (!png_ptr) {
         logLine("image: png create read struct failed\n");
         return IMAGE_ERR_NO_MEMORY;
@@ -349,10 +358,10 @@ static int load_png_rgba(SceUID fd, const char *path, void **out_data, int *out_
         free((void *)row_pointers_v);
         free((void *)rgba_buf_v);
         png_destroy_read_struct(&png_ptr, &info_ptr, NULL);
-        return result;
+        return *result_ptr;
     }
 
-    png_set_read_fn(png_ptr, &context, png_read_fn);
+    png_set_read_fn(png_ptr, context, png_read_fn);
     png_set_sig_bytes(png_ptr, 8);
     png_read_info(png_ptr, info_ptr);
 
@@ -449,6 +458,42 @@ static int load_png_rgba(SceUID fd, const char *path, void **out_data, int *out_
     return 0;
 }
 
+static int load_png_rgba(SceUID fd, const char *path, void **out_data, int *out_w, int *out_h, int *out_stride_bytes)
+{
+    (void)path;
+    if (fd < 0) {
+        return IMAGE_ERR_ARGUMENT;
+    }
+
+    if (fs_lseek(fd, 0, PSP_SEEK_SET) < 0) return IMAGE_ERR_IO;
+
+    u8 sig[8];
+    int read_size = fs_read(fd, sig, 8);
+    if (read_size != 8) return IMAGE_ERR_IO;
+    if (!png_check_sig(sig, 8)) {
+        logLine("image: png invalid signature\n");
+        return IMAGE_ERR_INVALID_DATA;
+    }
+
+    volatile int result = IMAGE_ERR_DECODE;
+    PngReadContext context = {fd, NULL, 0, 0, &result};
+    return load_png_rgba_common(&context, &result, out_data, out_w, out_h, out_stride_bytes);
+}
+
+static int load_png_rgba_mem(const u8 *buf, size_t size, void **out_data, int *out_w, int *out_h, int *out_stride_bytes)
+{
+    if (!buf || size < 8) {
+        return IMAGE_ERR_ARGUMENT;
+    }
+    if (!png_check_sig((png_const_bytep)buf, 8)) {
+        logLine("image: png invalid signature (mem)\n");
+        return IMAGE_ERR_INVALID_DATA;
+    }
+    volatile int result = IMAGE_ERR_DECODE;
+    PngReadContext context = {-1, buf, size, 8, &result};
+    return load_png_rgba_common(&context, &result, out_data, out_w, out_h, out_stride_bytes);
+}
+
 static int detect_image_format_from_header(const u8 *header, size_t header_size)
 {
     if (!header || header_size < 8) {
@@ -511,6 +556,30 @@ int image_load_rgba8888(const char *path, void **out_data, int *out_w, int *out_
 
     fs_close(fd);
     return result;
+}
+
+int image_load_rgba8888_memory(const void *buf, size_t size, void **out_data,
+                               int *out_w, int *out_h, int *out_stride_bytes)
+{
+    int format;
+
+    if (out_data) *out_data = NULL;
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    if (out_stride_bytes) *out_stride_bytes = 0;
+    if (!buf || size < 8 || !out_data || !out_w || !out_h) {
+        return IMAGE_ERR_ARGUMENT;
+    }
+
+    format = detect_image_format_from_header((const u8 *)buf, size);
+    if (format == 1) {
+        return load_png_rgba_mem((const u8 *)buf, size, out_data, out_w, out_h, out_stride_bytes);
+    }
+    if (format == 0) {
+        return load_jpeg_rgba_mem((const u8 *)buf, size, "<mem>", out_data, out_w, out_h, out_stride_bytes);
+    }
+    logLine("image: unsupported format in memory buffer (size=%zu)\n", size);
+    return IMAGE_ERR_UNSUPPORTED;
 }
 
 void image_free_rgba8888(void *data)

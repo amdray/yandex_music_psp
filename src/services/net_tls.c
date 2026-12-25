@@ -181,7 +181,9 @@ static void tls_conn_cleanup(NetTlsConnection *conn)
     conn->socket_fd = -1;
     conn->net.fd = -1;
     if (fd >= 0) sceNetInetClose(fd);
-    mbedtls_ssl_free(&conn->ssl);
+    if (!conn->is_plain) {
+        mbedtls_ssl_free(&conn->ssl);
+    }
     tls_connection_release(conn);
 }
 
@@ -436,8 +438,9 @@ int net_tls_config_is_ready(void)
     return s_tls_conf_ready;
 }
 
-// Установка TLS соединения
-int net_tls_connect(const char *hostname, int port, NetTlsConnection *out_conn)
+// Установка TLS или plain TCP соединения
+static int net_tls_connect_internal(const char *hostname, int port, int use_tls,
+                                    NetTlsConnection *out_conn)
 {
     int err;
     int sock = -1;
@@ -446,7 +449,7 @@ int net_tls_connect(const char *hostname, int port, NetTlsConnection *out_conn)
     struct in_addr addr;
     struct sockaddr_in sa;
 
-    if (!s_tls_conf_ready) {
+    if (use_tls && !s_tls_conf_ready) {
         logLine("tls: conf not ready\n");
         return NET_TLS_ERR_INVALID;
     }
@@ -457,17 +460,20 @@ int net_tls_connect(const char *hostname, int port, NetTlsConnection *out_conn)
     memset(out_conn, 0, sizeof(*out_conn));
     out_conn->socket_fd = -1;
     out_conn->net.fd = -1;
-    mbedtls_ssl_init(&out_conn->ssl);
+    out_conn->is_plain = use_tls ? 0 : 1;
+    if (use_tls) {
+        mbedtls_ssl_init(&out_conn->ssl);
+    }
     if (link_capture_online_generation(&network_generation) < 0) {
         logLine("tls: network not online\n");
-        mbedtls_ssl_free(&out_conn->ssl);
+        if (use_tls) mbedtls_ssl_free(&out_conn->ssl);
         return NET_TLS_ERR_OFFLINE;
     }
     if (tls_connection_register(out_conn) != 0) {
-        mbedtls_ssl_free(&out_conn->ssl);
+        if (use_tls) mbedtls_ssl_free(&out_conn->ssl);
         return NET_TLS_ERR_OFFLINE;
     }
-    logLine("tls: connect %s\n", hostname);
+    logLine("%s: connect %s:%d\n", use_tls ? "tls" : "tcp", hostname, port);
     err = dns_resolve(hostname, &addr, &address_cacheable,
                       dns_cancel_current_thread, NULL);
     if (err != 0) {
@@ -617,6 +623,13 @@ int net_tls_connect(const char *hostname, int port, NetTlsConnection *out_conn)
     out_conn->network_generation = network_generation;
     out_conn->recv_deadline_us = 0;
     out_conn->send_deadline_us = 0;
+    if (!use_tls) {
+        if (!net_tls_connection_is_current(out_conn)) {
+            tls_conn_cleanup(out_conn);
+            return NET_TLS_ERR_OFFLINE;
+        }
+        return 0;
+    }
     // Serialise handshakes: wait for exclusive access to s_tls_conf.
     // Total budget 30 s (cover_manager download can take up to ~10 s), sliced
     // into 200 ms waits so a bound cancel flag interrupts within one slice.
@@ -733,6 +746,16 @@ int net_tls_connect(const char *hostname, int port, NetTlsConnection *out_conn)
     return 0;
 }
 
+int net_tls_connect(const char *hostname, int port, NetTlsConnection *out_conn)
+{
+    return net_tls_connect_internal(hostname, port, 1, out_conn);
+}
+
+int net_tls_connect_plain(const char *hostname, int port, NetTlsConnection *out_conn)
+{
+    return net_tls_connect_internal(hostname, port, 0, out_conn);
+}
+
 static int dns_cancel_current_thread(void *ctx)
 {
     (void)ctx;
@@ -754,16 +777,18 @@ void net_tls_disconnect(NetTlsConnection *conn)
         return;
     }
 
-    logLine("tls: disconnect fd=%d\n", conn->socket_fd);
+    logLine("%s: disconnect fd=%d\n", conn->is_plain ? "tcp" : "tls", conn->socket_fd);
     logger_flush();
-    conn->close_notify_active = 1;
-    mbedtls_ssl_close_notify(&conn->ssl);
-    conn->close_notify_active = 0;
+    if (!conn->is_plain) {
+        conn->close_notify_active = 1;
+        mbedtls_ssl_close_notify(&conn->ssl);
+        conn->close_notify_active = 0;
+    }
     tls_conn_cleanup(conn);
     logger_flush();
 }
 
-// Чтение/запись через TLS
+// Чтение/запись через TLS или plain TCP
 int net_tls_read(NetTlsConnection *conn, unsigned char *buf, size_t len)
 {
     static int s_tls_read_count = 0;
@@ -772,6 +797,13 @@ int net_tls_read(NetTlsConnection *conn, unsigned char *buf, size_t len)
     }
     if (!link_generation_is_current(conn->network_generation)) {
         return MBEDTLS_ERR_NET_RECV_FAILED;
+    }
+    if (conn->is_plain) {
+        int rc = psp_net_recv(&conn->net, buf, len);
+        if (rc == MBEDTLS_ERR_NET_CONN_RESET) {
+            return 0;
+        }
+        return rc;
     }
     s_tls_read_count++;
     if (s_tls_read_count == 1) {
@@ -789,6 +821,9 @@ int net_tls_write(NetTlsConnection *conn, const unsigned char *buf, size_t len)
     }
     if (!link_generation_is_current(conn->network_generation)) {
         return MBEDTLS_ERR_NET_SEND_FAILED;
+    }
+    if (conn->is_plain) {
+        return psp_net_send(&conn->net, buf, len);
     }
     s_tls_write_count++;
     if (s_tls_write_count == 1) {

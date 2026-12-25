@@ -467,13 +467,37 @@ int splash_flow_has_error(const SplashFlow *flow)
 static void apply_retry_reset(SplashFlow *flow)
 {
     flow->playback_resume_requested = 0;
-    if (flow->state == SPLASH_STATE_AUTH_ERROR) {
+    flow->login_requested = 0;
+    if (flow->state == SPLASH_STATE_AUTH_ERROR ||
+        (flow->state == SPLASH_STATE_NET_ERROR && net_client_is_ready())) {
         flow->auth_result = -2;
         flow->auth_cancel = 0;
         splash_set_state(flow, SPLASH_STATE_AUTH_START);
     } else {
         flow->wlan_check_at_us = 0;
         splash_set_state(flow, SPLASH_STATE_NET_START);
+    }
+}
+
+void splash_flow_open_login(SplashFlow *flow)
+{
+    if (!flow) return;
+    flow->playback_resume_requested = 0;
+    flow->login_requested = 1;
+    logLine("splash: user requested login from error state\n");
+    splash_set_state(flow, SPLASH_STATE_READY);
+}
+
+void splash_flow_enter_offline(SplashFlow *flow, AppState *app)
+{
+    if (!flow) return;
+    flow->login_requested = 0;
+    flow->playback_resume_requested = 0;
+    logLine("splash: user requested offline menu\n");
+    if (app) {
+        splash_finish(flow, app);
+    } else {
+        splash_set_state(flow, SPLASH_STATE_READY);
     }
 }
 
@@ -764,8 +788,10 @@ void splash_flow_tick(SplashFlow *flow, AppState *app)
         break;
     case SPLASH_STATE_AUTH_START:
         if (!flow->token[0]) {
-            logLine("splash: empty token -> menu as guest\n");
-            splash_finish(flow, app);
+            logLine("splash: empty token -> offer device login\n");
+            flow->login_requested = 1;
+            flow->playback_resume_requested = 0;
+            splash_set_state(flow, SPLASH_STATE_READY);
             break;
         }
         flow->auth_result = -2;
@@ -805,9 +831,23 @@ void splash_flow_tick(SplashFlow *flow, AppState *app)
             playback_reporter_set_account(app->currentUser.uid, flow->token);
             cleanup_auth_thread(flow);
             splash_finish(flow, app);
-        } else if (flow->auth_result == -1) {
+        } else if (flow->auth_result != -2) {
+            int rc = flow->auth_result;
             cleanup_auth_thread(flow);
-            splash_set_state(flow, SPLASH_STATE_AUTH_ERROR);
+            if (rc == NET_HTTP_ERR_DNS) {
+                logLine("splash: auth DNS error rc=%d\n", rc);
+                splash_set_state(flow, SPLASH_STATE_NET_ERROR);
+                flow->status = "\xD0\x9E\xD1\x88\xD0\xB8\xD0\xB1\xD0\xBA\xD0\xB0 DNS \xE2\x80\x94 \xD0\xBD\xD0\xB5\xD1\x82 \xD1\x81\xD0\xBE\xD0\xB5\xD0\xB4\xD0\xB8\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F";
+            } else if (net_http_error_is_network(rc) || rc == -500) {
+                logLine("splash: auth network error rc=%d\n", rc);
+                splash_set_state(flow, SPLASH_STATE_NET_ERROR);
+                flow->status = "\xD0\x9D\xD0\xB5\xD1\x82 \xD1\x81\xD0\xBE\xD0\xB5\xD0\xB4\xD0\xB8\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xB8\xD1\x8F \xD1\x81 \xD1\x81\xD0\xB5\xD1\x80\xD0\xB2\xD0\xB5\xD1\x80\xD0\xBE\xD0\xBC";
+            } else {
+                logLine("splash: auth token rejected rc=%d -> offer device login\n", rc);
+                flow->login_requested = 1;
+                flow->playback_resume_requested = 0;
+                splash_set_state(flow, SPLASH_STATE_READY);
+            }
         }
         break;
     case SPLASH_STATE_WAVE_WAIT:

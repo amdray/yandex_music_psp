@@ -13,7 +13,9 @@
 #include "core/logger.h"
 #include "services/net_http.h"
 
+#define YM_FILE_INFO_V2_SECRET "p93jhgh689SBReK6ghtw62"
 #define YM_FILE_INFO_SECRET "kzqU4XhfCaY6B6JTHODeq5"
+#define YM_ANDROID_CLIENT_HDR "YandexMusicAndroid/24026621"
 #define YM_FILE_INFO_CODECS_MP3 "mp3"
 /* FLAC family: native FLAC and FLAC in MP4. */
 #define YM_FILE_INFO_CODECS_FLAC \
@@ -24,7 +26,9 @@
 #define YM_FILE_INFO_TRANSPORTS "raw"
 #define YM_FILE_INFO_TRANSPORTS_ENC "encraw"
 
-static int ym_download_build_file_info_url(const char *track_id,
+static int ym_download_build_file_info_url(const char *endpoint_path,
+                                             const char *secret,
+                                             const char *track_id,
                                              const char *quality,
                                              const char *codecs_query,
                                              const char *codecs_sign,
@@ -42,8 +46,8 @@ static int ym_download_build_file_info_url(const char *track_id,
     size_t olen = 0;
     int url_len;
 
-    if (!track_id || !quality || !codecs_query || !codecs_sign ||
-        !transports || !out_url || out_size == 0) {
+    if (!endpoint_path || !secret || !track_id || !quality || !codecs_query ||
+        !codecs_sign || !transports || !out_url || out_size == 0) {
         return -1;
     }
 
@@ -64,8 +68,8 @@ static int ym_download_build_file_info_url(const char *track_id,
     md_info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
     if (!md_info ||
         mbedtls_md_hmac(md_info,
-                        (const unsigned char *)YM_FILE_INFO_SECRET,
-                        strlen(YM_FILE_INFO_SECRET),
+                        (const unsigned char *)secret,
+                        strlen(secret),
                         (const unsigned char *)sign_input,
                         strlen(sign_input),
                         digest) != 0) {
@@ -92,9 +96,9 @@ static int ym_download_build_file_info_url(const char *track_id,
     }
 
     url_len = snprintf(out_url, out_size,
-                       "https://api.music.yandex.net/get-file-info"
+                       "https://api.music.yandex.net/%s"
                        "?ts=%s&trackId=%s&quality=%s&codecs=%s&sign=%s&transports=%s",
-                       ts, track_id, quality, codecs_query,
+                       endpoint_path, ts, track_id, quality, codecs_query,
                        sign_query, transports);
     curl_free(sign_query);
     if (url_len < 0 || (size_t)url_len >= out_size) {
@@ -127,6 +131,9 @@ static int ym_codec_family_match(const char *want, const char *got)
 }
 
 static YmStatus ym_download_fetch_variant(YmApiContext *ctx,
+                                            const char *endpoint_path,
+                                            const char *secret,
+                                            const char *client_hdr,
                                             const char *track_id,
                                             const char *quality,
                                             const char *codecs_query,
@@ -136,7 +143,7 @@ static YmStatus ym_download_fetch_variant(YmApiContext *ctx,
                                             YmDownloadVariant *out)
 {
     NetHttpResponse response;
-    char url[384];
+    char url[512];
     cJSON *root = NULL;
     cJSON *result = NULL;
     cJSON *download_info = NULL;
@@ -150,7 +157,8 @@ static YmStatus ym_download_fetch_variant(YmApiContext *ctx,
     int want_enc = 0;
     int ret;
 
-    if (!ctx || !ctx->oauth_token || !track_id || !quality || !codecs_query ||
+    if (!ctx || !ctx->oauth_token || !endpoint_path || !secret ||
+        !track_id || !quality || !codecs_query ||
         !codecs_sign || !transports || !want_codec || !out ||
         track_id[0] == '\0') {
         logLine("ym_api_download: invalid args ctx=%d token=%d track_id=%d out=%d\n",
@@ -163,18 +171,20 @@ static YmStatus ym_download_fetch_variant(YmApiContext *ctx,
     }
     memset(out, 0, sizeof(*out));
 
-    if (ym_download_build_file_info_url(track_id, quality, codecs_query,
-                                          codecs_sign, transports,
+    if (ym_download_build_file_info_url(endpoint_path, secret, track_id, quality,
+                                          codecs_query, codecs_sign, transports,
                                           url, sizeof(url)) != 0) {
         logger_flush();
         return YM_ERR_PARSE;
     }
 
-    logLine("ym_api_download: fetch %s/raw track_id='%s'\n", want_codec, track_id);
+    logLine("ym_api_download: fetch %s/%s via %s track_id='%s'\n",
+            want_codec, transports, endpoint_path, track_id);
 
     memset(&response, 0, sizeof(response));
     ret = http_request(&(HttpRequest){
         .method = HTTP_GET, .url = url, .token = ctx->oauth_token,
+        .client_header = client_hdr,
         .initial_buffer = HTTP_TLS_BUFFER_SMALL
     }, &response);
     if (ret != 0) {
@@ -215,13 +225,23 @@ static YmStatus ym_download_fetch_variant(YmApiContext *ctx,
         return YM_ERR_PARSE;
     }
 
+    /* /resources/v2/file-info returns a flat JSON object directly at root
+     * ({"trackId":...,"codec":"flac-mp4","urls":[...]}), while /get-file-info
+     * wraps it inside result.downloadInfo. Support both cleanly. */
     result = cJSON_GetObjectItemCaseSensitive(root, "result");
     if (result && cJSON_IsObject(result)) {
         download_info = cJSON_GetObjectItemCaseSensitive(result, "downloadInfo");
+        if (!download_info || !cJSON_IsObject(download_info)) {
+            if (cJSON_GetObjectItemCaseSensitive(result, "codec") != NULL) {
+                download_info = result;
+            }
+        }
+    } else if (cJSON_GetObjectItemCaseSensitive(root, "codec") != NULL) {
+        download_info = root;
     }
 
     if (!download_info || !cJSON_IsObject(download_info)) {
-        logLine("ym_api_download: missing result.downloadInfo\n");
+        logLine("ym_api_download: missing file-info payload\n");
         cJSON_Delete(root);
         logger_flush();
         return YM_ERR_PARSE;
@@ -348,31 +368,79 @@ static YmStatus ym_download_fetch_variant(YmApiContext *ctx,
     return YM_OK;
 }
 
+static int ym_should_fallback_status(YmStatus st)
+{
+    return st != YM_OK && st != YM_ERR_AUTH &&
+           st != YM_ERR_CANCELLED && st != YM_ERR_NETWORK;
+}
+
 YmStatus ym_api_download_get_mp3_raw(YmApiContext *ctx,
                                      const char *track_id,
                                      const char *quality,
                                      YmDownloadVariant *out)
 {
-    return ym_download_fetch_variant(ctx, track_id, quality,
-                                     YM_FILE_INFO_CODECS_MP3,
-                                     YM_FILE_INFO_CODECS_MP3,
-                                     YM_FILE_INFO_TRANSPORTS, "mp3", out);
+    YmStatus status = ym_download_fetch_variant(ctx, "resources/v2/file-info",
+                                                YM_FILE_INFO_V2_SECRET,
+                                                YM_ANDROID_CLIENT_HDR,
+                                                track_id, quality,
+                                                YM_FILE_INFO_CODECS_MP3,
+                                                YM_FILE_INFO_CODECS_MP3,
+                                                YM_FILE_INFO_TRANSPORTS,
+                                                "mp3", out);
+    if (ym_should_fallback_status(status)) {
+        status = ym_download_fetch_variant(ctx, "get-file-info",
+                                           YM_FILE_INFO_SECRET, NULL,
+                                           track_id, quality,
+                                           YM_FILE_INFO_CODECS_MP3,
+                                           YM_FILE_INFO_CODECS_MP3,
+                                           YM_FILE_INFO_TRANSPORTS,
+                                           "mp3", out);
+    }
+    return status;
 }
 
 YmStatus ym_api_download_get_flac_raw(YmApiContext *ctx,
                                       const char *track_id,
                                       YmDownloadVariant *out)
 {
-    YmStatus status = ym_download_fetch_variant(ctx, track_id, "lossless",
+    /* 1. New Android v2 endpoint with unencrypted raw transport (zero AES CPU load). */
+    YmStatus status = ym_download_fetch_variant(ctx, "resources/v2/file-info",
+                                                YM_FILE_INFO_V2_SECRET,
+                                                YM_ANDROID_CLIENT_HDR,
+                                                track_id, "lossless",
                                                 YM_FILE_INFO_CODECS_FLAC,
                                                 YM_FILE_INFO_CODECS_FLAC_NC,
-                                                YM_FILE_INFO_TRANSPORTS_ENC,
+                                                YM_FILE_INFO_TRANSPORTS,
                                                 "flac", out);
-    if (status == YM_ERR_UNSUPPORTED) {
-        status = ym_download_fetch_variant(ctx, track_id, "lossless",
-                                          YM_FILE_INFO_CODECS_FLAC,
-                                          YM_FILE_INFO_CODECS_FLAC_NC,
-                                          YM_FILE_INFO_TRANSPORTS, "flac", out);
+    /* 2. Fallback: v1 /get-file-info with unencrypted raw (Android signing key). */
+    if (ym_should_fallback_status(status)) {
+        status = ym_download_fetch_variant(ctx, "get-file-info",
+                                           YM_FILE_INFO_V2_SECRET,
+                                           YM_ANDROID_CLIENT_HDR,
+                                           track_id, "lossless",
+                                           YM_FILE_INFO_CODECS_FLAC,
+                                           YM_FILE_INFO_CODECS_FLAC_NC,
+                                           YM_FILE_INFO_TRANSPORTS,
+                                           "flac", out);
+    }
+    /* 3. Fallback: desktop /get-file-info raw, then encraw (AES-128-CTR). */
+    if (ym_should_fallback_status(status)) {
+        status = ym_download_fetch_variant(ctx, "get-file-info",
+                                           YM_FILE_INFO_SECRET, NULL,
+                                           track_id, "lossless",
+                                           YM_FILE_INFO_CODECS_FLAC,
+                                           YM_FILE_INFO_CODECS_FLAC_NC,
+                                           YM_FILE_INFO_TRANSPORTS,
+                                           "flac", out);
+    }
+    if (ym_should_fallback_status(status)) {
+        status = ym_download_fetch_variant(ctx, "get-file-info",
+                                           YM_FILE_INFO_SECRET, NULL,
+                                           track_id, "lossless",
+                                           YM_FILE_INFO_CODECS_FLAC,
+                                           YM_FILE_INFO_CODECS_FLAC_NC,
+                                           YM_FILE_INFO_TRANSPORTS_ENC,
+                                           "flac", out);
     }
     return status;
 }
@@ -382,8 +450,22 @@ YmStatus ym_api_download_get_aac_raw(YmApiContext *ctx,
                                      const char *quality,
                                      YmDownloadVariant *out)
 {
-    return ym_download_fetch_variant(ctx, track_id, quality,
-                                     YM_FILE_INFO_CODECS_AAC,
-                                     YM_FILE_INFO_CODECS_AAC,
-                                     YM_FILE_INFO_TRANSPORTS, "aac", out);
+    YmStatus status = ym_download_fetch_variant(ctx, "resources/v2/file-info",
+                                                YM_FILE_INFO_V2_SECRET,
+                                                YM_ANDROID_CLIENT_HDR,
+                                                track_id, quality,
+                                                YM_FILE_INFO_CODECS_AAC,
+                                                YM_FILE_INFO_CODECS_AAC,
+                                                YM_FILE_INFO_TRANSPORTS,
+                                                "aac", out);
+    if (ym_should_fallback_status(status)) {
+        status = ym_download_fetch_variant(ctx, "get-file-info",
+                                           YM_FILE_INFO_SECRET, NULL,
+                                           track_id, quality,
+                                           YM_FILE_INFO_CODECS_AAC,
+                                           YM_FILE_INFO_CODECS_AAC,
+                                           YM_FILE_INFO_TRANSPORTS,
+                                           "aac", out);
+    }
+    return status;
 }

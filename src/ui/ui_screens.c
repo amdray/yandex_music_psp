@@ -27,6 +27,7 @@
 #include "services/token_loader.h"
 #include "services/wave.h"
 #include "services/playback_reporter.h"
+#include "services/ym_lyrics.h"
 
 #include "ui/ui_screen_splash.h"
 #include "ui/ui_screen_menu.h"
@@ -42,7 +43,12 @@
 #include "ui/ui_screen_eq.h"
 #include "ui/ui_screen_search.h"
 #include "ui/ui_screen_help.h"
+#include "ui/ui_screen_about.h"
 #include "ui/ui_screen_memory.h"
+#include "ui/ui_screen_discover.h"
+#include "ui/ui_screen_waves.h"
+#include "ui/ui_screen_lyudskoe.h"
+#include "ui/ui_screen_downloads.h"
 #include "ui/ui_common.h"
 #include "ui/ui_icon_atlas.h"
 #include "ui/ui_glow_bg.h"
@@ -97,6 +103,14 @@ static void splash_update(AppState *state)
 {
     splash_flow_tick(&s_splash_flow, state);
     if (!s_splash_flow.ready) return;
+
+    if (s_splash_flow.login_requested) {
+        logLine("splash: ready -> menu + device_login\n");
+        logger_flush();
+        app_state_reset(state, SCREEN_MENU);
+        ui_screens_navigate(state, SCREEN_DEVICE_LOGIN);
+        return;
+    }
 
     if (s_splash_flow.playback_resume_requested) {
         logLine("splash: ready -> menu+now_playing restored\n");
@@ -272,6 +286,42 @@ static const ScreenDesc s_screen_table[SCREEN_COUNT] = {
     [SCREEN_MEMORY] = {
         .name = "memory",
         .render = ui_screen_memory_render,
+    },
+    [SCREEN_DISCOVER] = {
+        .name = "discover",
+        .on_enter = ui_screen_discover_on_enter,
+        .on_exit = ui_screen_discover_on_exit,
+        .update = ui_screen_discover_update,
+        .handle_input = ui_screen_discover_handle_input,
+        .render = ui_screen_discover_render,
+    },
+    [SCREEN_WAVES] = {
+        .name = "waves",
+        .on_enter = ui_screen_waves_on_enter,
+        .on_exit = ui_screen_waves_on_exit,
+        .update = ui_screen_waves_update,
+        .handle_input = ui_screen_waves_handle_input,
+        .render = ui_screen_waves_render,
+    },
+    [SCREEN_LYUDSKOE] = {
+        .name = "lyudskoe",
+        .on_enter = ui_screen_lyudskoe_on_enter,
+        .on_exit = ui_screen_lyudskoe_on_exit,
+        .update = ui_screen_lyudskoe_update,
+        .handle_input = ui_screen_lyudskoe_handle_input,
+        .render = ui_screen_lyudskoe_render,
+    },
+    [SCREEN_DOWNLOADS] = {
+        .name = "downloads",
+        .on_enter = ui_screen_downloads_on_enter,
+        .on_exit = ui_screen_downloads_on_exit,
+        .update = ui_screen_downloads_update,
+        .handle_input = ui_screen_downloads_handle_input,
+        .render = ui_screen_downloads_render,
+    },
+    [SCREEN_ABOUT] = {
+        .name = "about",
+        .render = ui_screen_about_render,
     },
 };
 
@@ -611,6 +661,7 @@ int ui_screens_init(void)
 
     splash_flow_init(&s_splash_flow);
     ui_screen_memory_init();
+    ui_screen_waves_init();
     net_ui_status_init();
     glow_bg_init();
     idle_init();
@@ -655,6 +706,7 @@ int ui_screens_shutdown(void)
     glow_bg_free();
     net_tls_quiesce_begin();
     if (wave_quiesce() < 0) quiesced = 0;
+    if (ym_lyrics_quiesce() < 0) quiesced = 0;
     if (splash_flow_quiesce(&s_splash_flow) < 0) quiesced = 0;
     if (track_like_quiesce() < 0) quiesced = 0;
     if (playback_controller_quiesce() < 0) quiesced = 0;

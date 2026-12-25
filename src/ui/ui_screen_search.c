@@ -12,6 +12,8 @@
 
 #include "app/app_state.h"
 #include "core/logger.h"
+#include "fonts/text.h"
+#include "services/cover_manager.h"
 #include "services/locale.h"
 #include "services/net_tls.h"
 #include "services/osk_input.h"
@@ -20,11 +22,13 @@
 #include "services/token_loader.h"
 #include "services/ym_api.h"
 #include "services/ym_api_search.h"
+#include "services/ym_uncensored.h"
 #include "ui/ui_common.h"
 #include "ui/ui_draw.h"
+#include "ui/ui_icon_atlas.h"
 #include "ui/ui_screens.h"
 
-#define SEARCH_VISIBLE_ROWS 6
+#define SEARCH_VISIBLE_ROWS 5
 #define SEARCH_QUERY_MAX 128
 
 // Статус: 0 нет запроса, 1 загрузка, 2 готово, -1 ошибка/отмена.
@@ -49,6 +53,8 @@ static volatile int s_cancel = 0;
 static volatile int s_done = 0;
 static volatile int s_rc = -1;
 static char s_token[256];
+static int s_last_cov_start = -1;
+static int s_last_cov_valid = -1;
 
 static void search_join_worker(void)
 {
@@ -167,6 +173,8 @@ static void search_start_worker(void)
     s_count = 0;
     s_selected = 0;
     s_scroll = 0;
+    s_last_cov_start = -1;
+    s_last_cov_valid = -1;
     memset(s_meta_valid, 0, sizeof(s_meta_valid));
     s_generation++;
     s_status = 1;
@@ -236,6 +244,8 @@ static void search_play_at(AppState *state, int index)
 void ui_screen_search_on_enter(AppState *state)
 {
     (void)state;
+    s_last_cov_start = -1;
+    s_last_cov_valid = -1;
     if (s_has_query && s_count > 0) {
         return;  // повторный вход: показываем прошлые результаты
     }
@@ -263,20 +273,41 @@ void ui_screen_search_on_exit(AppState *state)
 void ui_screen_search_update(AppState *state)
 {
     (void)state;
-    if (s_status != 1) {
-        return;
+    if (s_status == 1 && search_poll_finished() && s_done) {
+        if (s_rc == 0 && s_count > 0) {
+            s_status = 2;
+            s_last_cov_start = -1;
+            logLine("search: ready count=%d\n", s_count);
+        } else {
+            s_status = -1;
+            logLine("search: failed\n");
+        }
+        logger_flush();
     }
-    if (!search_poll_finished() || !s_done) {
-        return;
+
+    if (s_count > 0) {
+        int i;
+        int end = s_scroll + SEARCH_VISIBLE_ROWS + 2;
+        int valid_now = 0;
+        if (end > s_count) end = s_count;
+        for (i = s_scroll; i < end; i++) {
+            if (s_meta_valid[i]) valid_now++;
+        }
+        if (s_last_cov_start != s_scroll || s_last_cov_valid != valid_now) {
+            s_last_cov_start = s_scroll;
+            s_last_cov_valid = valid_now;
+            for (i = s_scroll; i < end; i++) {
+                if (s_meta_valid[i] && s_meta[i].cover_uri[0] && s_meta[i].album_id != 0) {
+                    cover_manager_request_cover(COVER_ENTITY_ALBUM, s_meta[i].album_id,
+                                                s_meta[i].cover_uri,
+                                                (i < s_scroll + SEARCH_VISIBLE_ROWS)
+                                                    ? COVER_PRIORITY_VISIBLE
+                                                    : COVER_PRIORITY_NEARBY,
+                                                NULL);
+                }
+            }
+        }
     }
-    if (s_rc == 0 && s_count > 0) {
-        s_status = 2;
-        logLine("search: ready count=%d\n", s_count);
-    } else {
-        s_status = -1;
-        logLine("search: failed\n");
-    }
-    logger_flush();
 }
 
 void ui_screen_search_handle_input(AppState *state, const InputState *input)
@@ -326,15 +357,15 @@ void ui_screen_search_render(const AppState *state)
     ui_common_draw_header(locale_get(LOCALE_SCREEN_SEARCH));
     snprintf(line, sizeof(line), "%.100s",
              s_has_query ? s_query : "...");
-    ui_draw_text(16.0f, 30.0f, line, UI_COLOR_ACTIVE);
+    ui_draw_text(16.0f, 43.0f, line, UI_COLOR_ACTIVE);
 
     if (s_status == 1) {
-        ui_draw_text(16.0f, 52.0f, "...", UI_COLOR_ACCENT);
+        ui_draw_text(16.0f, 64.0f, "...", UI_COLOR_ACCENT);
     } else if (s_status == -1 && s_count == 0) {
-        ui_draw_text(16.0f, 52.0f,
+        ui_draw_text(16.0f, 64.0f,
                      locale_get(LOCALE_SCREEN_EMPTY), UI_COLOR_ACTIVE);
     } else if (s_status == 2 && s_count == 0) {
-        ui_draw_text(16.0f, 52.0f,
+        ui_draw_text(16.0f, 64.0f,
                      locale_get(LOCALE_SCREEN_EMPTY), UI_COLOR_ACTIVE);
     } else if (s_count > 0) {
         start_idx = s_scroll;
@@ -349,26 +380,55 @@ void ui_screen_search_render(const AppState *state)
             end_idx = s_count;
         }
         for (row = start_idx; row < end_idx; row++) {
-            float y = 52.0f + (float)(row - start_idx) * 34.0f;
-            if (row == s_selected) {
-                ui_draw_rect(16.0f, y - 3.0f, 6.0f, 30.0f,
-                             UI_COLOR_ACCENT);
+            float y = 62.0f + (float)(row - start_idx) * 40.0f;
+            int is_sel = (row == s_selected);
+            int unc = ym_uncensored_enabled() && ym_uncensored_has_track(s_refs[row].id);
+            float tx_row = 62.0f;
+            float tw_row = 410.0f;
+            if (is_sel) {
+                ui_draw_rect(16.0f, y - 2.0f, 5.0f, 32.0f, UI_COLOR_ACCENT);
             }
-            if (s_meta_valid[row]) {
-                if (s_meta[row].artist[0]) {
-                    snprintf(line, sizeof(line), "%d. %s - %s",
-                             row + 1, s_meta[row].artist,
-                             s_meta[row].title);
-                } else {
-                    snprintf(line, sizeof(line), "%d. %s",
-                             row + 1, s_meta[row].title);
+            if (s_meta_valid[row] && s_meta[row].album_id != 0) {
+                if (!cover_manager_draw_cover(COVER_ENTITY_ALBUM, s_meta[row].album_id,
+                                              NULL, 26, (int)y, 30, 30) &&
+                    cover_manager_is_loading(COVER_ENTITY_ALBUM, s_meta[row].album_id, NULL)) {
+                    ui_draw_rect(26.0f, y, 30.0f, 30.0f, UI_COLOR_INACTIVE);
                 }
             } else {
-                snprintf(line, sizeof(line), "%d. %s", row + 1, s_refs[row].id);
+                ui_draw_rect(26.0f, y, 30.0f, 30.0f, UI_COLOR_PANEL);
             }
-            ui_draw_text(30.0f, y, line,
-                         row == s_selected
-                             ? UI_COLOR_PRIMARY : UI_COLOR_ACTIVE);
+            if (unc && ui_icon_atlas_draw("in_lyud", 62, (int)y, UI_COLOR_ACCENT) == 0) {
+                tx_row = 79.0f;
+                tw_row = 393.0f;
+            }
+            if (s_meta_valid[row]) {
+                const TrackEntry *tr = &s_meta[row];
+                char line2[128];
+                int dur_s = tr->duration_ms > 0 ? tr->duration_ms / 1000 : 0;
+                if (tr->artist[0]) {
+                    snprintf(line, sizeof(line), "%s - %s", tr->artist, tr->title);
+                } else {
+                    snprintf(line, sizeof(line), "%s", tr->title);
+                }
+                text_render_clipped(tx_row, y, line,
+                                    is_sel ? UI_COLOR_PRIMARY : UI_COLOR_ACTIVE, tw_row);
+                snprintf(line2, sizeof(line2), "%d:%02d%s%s",
+                         dur_s / 60, dur_s % 60,
+                         tr->genre[0] ? " \xE2\x80\xA2 " : "",
+                         tr->genre);
+                text_render_clipped(62.0f, y + 16.0f, line2, UI_COLOR_INACTIVE, 390.0f);
+                if (tr->explicit_content) {
+                    float ex_x = 62.0f + text_measure_width(line2) + 5.0f;
+                    if (ex_x + 14.0f <= 476.0f) {
+                        ui_icon_atlas_draw("in_explicit", (int)ex_x, (int)(y + 15.0f),
+                                           is_sel ? UI_COLOR_ACTIVE : UI_COLOR_INACTIVE);
+                    }
+                }
+            } else {
+                snprintf(line, sizeof(line), "%d. #%s", row + 1, s_refs[row].id);
+                text_render_clipped(tx_row, y + 6.0f, line,
+                                    is_sel ? UI_COLOR_PRIMARY : UI_COLOR_INACTIVE, tw_row);
+            }
         }
     }
 }

@@ -1634,19 +1634,37 @@ static int s_get_and_log(const char *url, const char *token, int buf_size,
 int net_client_fetch_user_info(const char *token, UserInfo *info)
 {
     NetHttpResponse response;
-    int ret = -1;
+    int ret;
 
-    if (!info || !token) {
-        return -1;
+    if (!info || !token || !token[0]) {
+        return -401;
     }
 
     logLine("net: fetch user info start\n");
-    if (s_get_and_log("https://api.music.yandex.net/account/status", token,
-                      HTTP_TLS_BUFFER_SMALL, "data/logs/account_status_response.json",
-                      &response) != 0) {
-        return -1;
+    memset(&response, 0, sizeof(response));
+    ret = http_request(&(HttpRequest){
+        .method = HTTP_GET,
+        .url = "https://api.music.yandex.net/account/status",
+        .token = token,
+        .initial_buffer = HTTP_TLS_BUFFER_SMALL
+    }, &response);
+    if (ret != 0) {
+        logLine("net: fetch user info http failed ret=%d\n", ret);
+        net_http_response_free(&response);
+        return ret;
     }
-    ret = (api_parser_account_status(response.body, (size_t)response.body_size, info) == 0) ? 0 : -1;
+    logLine("net: fetch user info status=%d body=%d\n",
+            response.status_code, response.body_size);
+    if (response.status_code == 401 || response.status_code == 403) {
+        net_http_response_free(&response);
+        return -401;
+    }
+    if (response.status_code != 200 || !response.body || response.body_size <= 0) {
+        net_http_response_free(&response);
+        return -500;
+    }
+    ret = (api_parser_account_status(response.body, (size_t)response.body_size, info) == 0)
+              ? 0 : -401;
     if (ret != 0) {
         logLine("net: failed to parse account status\n");
     }

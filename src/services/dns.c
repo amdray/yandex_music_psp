@@ -413,7 +413,12 @@ static int get_dns_servers(unsigned int generation,
     if (net_stack_get_snapshot(&after) < 0 ||
         after.apctl_state != PSP_NET_APCTL_STATE_GOT_IP ||
         after.generation != generation) return DNS_ERR_OFFLINE;
-    if (count == 0) return DNS_ERR_LOOKUP;
+    if (count == 0) {
+        if (inet_aton("77.88.8.8", &servers[0]) != 0) count = 1;
+        if (inet_aton("8.8.8.8", &servers[count]) != 0) count++;
+        if (count == 0) return DNS_ERR_LOOKUP;
+        logLine("dns: apctl returned no DNS, using fallback 77.88.8.8, 8.8.8.8\n");
+    }
     *out_count = count;
     return 0;
 }

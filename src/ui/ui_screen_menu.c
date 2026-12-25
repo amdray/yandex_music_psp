@@ -9,6 +9,8 @@
 #include "services/locale.h"
 #include "services/eq.h"
 #include "services/download_settings.h"
+#include "services/ym_uncensored.h"
+#include "services/ym_lyrics.h"
 #include "services/screen_idle.h"
 #include "services/cpu_clock.h"
 #include "services/last_play.h"
@@ -28,11 +30,14 @@
 // в отрисовке, стал навигируемым и кликабельным. Рассинхрон невозможен by design.
 static const MenuItem kMainMenu[] = {
     { LOCALE_MENU_NOW_PLAYING, SCREEN_NOW_PLAYING,   0, UI_NAV_SCREEN },
-    { LOCALE_MENU_ALBUMS,      SCREEN_ALBUM_LIST,    0, UI_NAV_SCREEN },
+    { LOCALE_MENU_WAVE,        SCREEN_WAVES,         1, UI_NAV_SCREEN },
+    { LOCALE_MENU_DISCOVER,    SCREEN_DISCOVER,      1, UI_NAV_SCREEN },
+    { LOCALE_MENU_LYUDSKOE,    SCREEN_LYUDSKOE,      0, UI_NAV_SCREEN },
     { LOCALE_MENU_PLAYLISTS,   SCREEN_PLAYLIST_LIST, 1, UI_NAV_SCREEN },
-    { LOCALE_MENU_ARTISTS,     SCREEN_ARTIST,        0, UI_NAV_SCREEN },
-    { LOCALE_MENU_WAVE,        SCREEN_NOW_PLAYING,   0, UI_NAV_WAVE },
-    { LOCALE_MENU_SEARCH,      SCREEN_SEARCH,        0, UI_NAV_SCREEN },
+    { LOCALE_MENU_ALBUMS,      SCREEN_ALBUM_LIST,    1, UI_NAV_SCREEN },
+    { LOCALE_MENU_ARTISTS,     SCREEN_ARTIST,        1, UI_NAV_SCREEN },
+    { LOCALE_MENU_DOWNLOADS,   SCREEN_DOWNLOADS,     0, UI_NAV_SCREEN },
+    { LOCALE_MENU_SEARCH,      SCREEN_SEARCH,        1, UI_NAV_SCREEN },
     { LOCALE_MENU_SETTINGS,    SCREEN_SETTINGS,      0, UI_NAV_SCREEN },
 };
 
@@ -43,17 +48,20 @@ static const MenuItem kSettingsMenu[] = {
     { LOCALE_MENU_ACCOUNT,     SCREEN_ACCOUNT,       0, UI_NAV_SCREEN },
     { LOCALE_SETTINGS_DIAGNOSTICS, SCREEN_SETTINGS_DIAGNOSTICS, 0, UI_NAV_SCREEN },
     { LOCALE_MENU_HELP,        SCREEN_HELP,          0, UI_NAV_SCREEN },
+    { LOCALE_MENU_ABOUT,       SCREEN_ABOUT,         0, UI_NAV_SCREEN },
 };
 
 static const MenuItem kPlaybackSettingsMenu[] = {
     { LOCALE_MENU_AUDIO_CODEC, SCREEN_COUNT,         0, UI_NAV_SCREEN },
     { LOCALE_MENU_AUDIO_QUALITY, SCREEN_COUNT,       0, UI_NAV_SCREEN },
+    { LOCALE_MENU_UNCENSORED,  SCREEN_COUNT,         0, UI_NAV_SCREEN },
     { LOCALE_MENU_EQ,          SCREEN_EQ,            0, UI_NAV_SCREEN },
     { LOCALE_MENU_AUTOPLAY,    SCREEN_COUNT,         0, UI_NAV_SCREEN },
     { LOCALE_MENU_RETAIN_DOWNLOADS, SCREEN_COUNT,    0, UI_NAV_SCREEN },
 };
 
 static const MenuItem kDisplaySettingsMenu[] = {
+    { LOCALE_MENU_LYRICS,      SCREEN_COUNT,         0, UI_NAV_SCREEN },
     { LOCALE_MENU_GLOW_STYLE,  SCREEN_COUNT,         0, UI_NAV_SCREEN },
     { LOCALE_MENU_THEME,       SCREEN_COUNT,         0, UI_NAV_SCREEN },
     { LOCALE_MENU_IDLE,        SCREEN_COUNT,         0, UI_NAV_SCREEN },
@@ -122,6 +130,18 @@ static void menu_layout_slot(const UiLayoutWidget *widget, void *user_data)
                 snprintf(quality_row, sizeof(quality_row), "%s: %s", label,
                          value);
                 label = quality_row;
+            } else if (ctx->items[i].label == LOCALE_MENU_UNCENSORED) {
+                int on = ym_uncensored_enabled();
+                int count = ym_uncensored_catalog_count();
+                if (on && count > 0) {
+                    snprintf(quality_row, sizeof(quality_row), "%s: %s (%d)",
+                             label, locale_get(LOCALE_SETTING_ON), count);
+                } else {
+                    snprintf(quality_row, sizeof(quality_row), "%s: %s",
+                             label, locale_get(on ? LOCALE_SETTING_ON
+                                                  : LOCALE_SETTING_OFF));
+                }
+                label = quality_row;
             } else if (ctx->items[i].label == LOCALE_MENU_CPU_CLOCK) {
                 snprintf(quality_row, sizeof(quality_row), "%s: %d %s", label,
                          cpu_clock_mhz(), locale_get(LOCALE_UNIT_MHZ));
@@ -175,6 +195,16 @@ static void menu_layout_slot(const UiLayoutWidget *widget, void *user_data)
                 snprintf(quality_row, sizeof(quality_row), "%s: %s", label,
                          locale_get(audio_cache_retain_downloads()
                              ? LOCALE_SETTING_ON : LOCALE_SETTING_OFF));
+                label = quality_row;
+            } else if (ctx->items[i].label == LOCALE_MENU_LYRICS) {
+                int lm = ym_lyrics_get_mode();
+                LocaleKey mk = (lm == YM_LYRICS_MODE_ALWAYS)
+                                   ? LOCALE_LYRICS_MODE_ALWAYS
+                                   : (lm == YM_LYRICS_MODE_ON
+                                          ? LOCALE_LYRICS_MODE_ON
+                                          : LOCALE_SETTING_OFF);
+                snprintf(quality_row, sizeof(quality_row), "%s: %s",
+                         label, locale_get(mk));
                 label = quality_row;
             } else if (ctx->items[i].label == LOCALE_MENU_GLOW_STYLE) {
                 const char *value = locale_get(
@@ -257,6 +287,15 @@ static void menu_render(const AppState *state, const MenuItem *items,
 
 void ui_screen_menu_handle_input(AppState *state, const InputState *input)
 {
+    /* Square on "My wave" starts default My Wave immediately in 1 click. */
+    if ((input->pressed & PSP_CTRL_SQUARE) &&
+        state->menu_index >= 0 && state->menu_index < MENU_COUNT(kMainMenu) &&
+        kMainMenu[state->menu_index].target == SCREEN_WAVES &&
+        state->currentUser.uid > 0) {
+        WaveRequestParams params = {0};
+        ui_screens_start_wave(state, &params);
+        return;
+    }
     menu_handle_input(state, input, kMainMenu, MENU_COUNT(kMainMenu),
                       &state->menu_index, "menu");
 }
@@ -289,6 +328,8 @@ static void settings_item_input(LocaleKey label, const InputState *input)
                           % DOWNLOAD_QUALITY_COUNT;
             download_settings_set_quality((DownloadQuality)quality);
         }
+    } else if (label == LOCALE_MENU_UNCENSORED) {
+        ym_uncensored_set_enabled((input->pressed & PSP_CTRL_RIGHT) != 0);
     } else if (label == LOCALE_MENU_CPU_CLOCK) {
         cpu_clock_cycle((input->pressed & PSP_CTRL_RIGHT) ? 1 : -1);
     } else if (label == LOCALE_MENU_AUTOPLAY) {
@@ -307,6 +348,8 @@ static void settings_item_input(LocaleKey label, const InputState *input)
         screen_idle_set_off_on_power((input->pressed & PSP_CTRL_RIGHT) != 0);
     } else if (label == LOCALE_MENU_LOGS) {
         logger_set_enabled((input->pressed & PSP_CTRL_RIGHT) != 0);
+    } else if (label == LOCALE_MENU_LYRICS) {
+        ym_lyrics_cycle_mode((input->pressed & PSP_CTRL_RIGHT) ? 1 : -1);
     } else if (label == LOCALE_MENU_GLOW_STYLE) {
         int style = glow_bg_get_style();
         if (input->pressed & PSP_CTRL_RIGHT) {

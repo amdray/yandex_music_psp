@@ -2,6 +2,7 @@
  * Moved from ym_api_playlists.c (hydrate path) with the documented fixes. */
 #include "services/ym_api_track_parse.h"
 #include "services/ym_api_genres.h"
+#include "services/ym_uncensored.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -262,6 +263,19 @@ int ym_api_parse_track_from_object_for_album(cJSON *track_obj,
     if (explicit_node && cJSON_IsString(explicit_node) && explicit_node->valuestring) {
         entry->explicit_content = (strcmp(explicit_node->valuestring, "explicit") == 0) ? 1 : 0;
     }
+    if (!entry->explicit_content) {
+        cJSON *disc = cJSON_GetObjectItemCaseSensitive(track_obj, "disclaimers");
+        if (disc && cJSON_IsArray(disc)) {
+            cJSON *ditem = NULL;
+            cJSON_ArrayForEach(ditem, disc) {
+                if (cJSON_IsString(ditem) && ditem->valuestring &&
+                    strcmp(ditem->valuestring, "explicit") == 0) {
+                    entry->explicit_content = 1;
+                    break;
+                }
+            }
+        }
+    }
 
     available_node = cJSON_GetObjectItemCaseSensitive(track_obj, "available");
     if (cJSON_IsTrue(available_node)) {
@@ -273,6 +287,10 @@ int ym_api_parse_track_from_object_for_album(cJSON *track_obj,
     }
     if (no_rights) {
         entry->available = 0;
+    }
+    if (!entry->available && ym_uncensored_enabled() &&
+        ym_uncensored_has_track(entry->id)) {
+        entry->available = 1;
     }
 
     return 0;

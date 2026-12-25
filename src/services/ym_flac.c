@@ -20,8 +20,8 @@
 #include "dr_flac.h"
 #pragma GCC diagnostic pop
 
-#define YM_FLAC_POOL_SIZE (64 * 1024)
-#define YM_FLAC_ALLOC_MAX 8
+#define YM_FLAC_POOL_SIZE (128 * 1024)
+#define YM_FLAC_ALLOC_MAX 16
 
 static unsigned char s_pool[YM_FLAC_POOL_SIZE] __attribute__((aligned(16)));
 static size_t s_pool_top = 0;
@@ -104,9 +104,11 @@ struct YmFlac {
     int64_t c_vbase;
     int64_t c_off;
     int64_t c_size;
+    int decim;          /* 1 = native (<=48kHz), 2 = 88.2/96->44.1/48, 4 = 176.4/192->44.1/48 */
 };
 
 static YmFlac s_flac;
+static short s_decim_tmp[2048 * 2];
 
 int ym_flac_at_end(YmFlac *f)
 {
@@ -245,6 +247,13 @@ static YmFlac *ym_flac_open_common(void)
         return NULL;
     }
     s_flac.dec = dec;
+    if (dec->sampleRate == 176400 || dec->sampleRate == 192000) {
+        s_flac.decim = 4;
+    } else if (dec->sampleRate == 88200 || dec->sampleRate == 96000) {
+        s_flac.decim = 2;
+    } else {
+        s_flac.decim = 1;
+    }
     s_flac_used = 1;
     return &s_flac;
 }
@@ -292,28 +301,84 @@ fail:
 
 int ym_flac_format(YmFlac *f, YmFlacFormat *out)
 {
+    int decim;
     if (!f || !f->dec || !out) return -1;
-    out->sample_rate = (int)f->dec->sampleRate;
-    out->channels = (int)f->dec->channels;
+    decim = f->decim > 0 ? f->decim : 1;
+    out->sample_rate = (int)(f->dec->sampleRate / (unsigned)decim);
+    out->channels = (f->dec->channels == 1 || f->dec->channels == 2) ? 2 : (int)f->dec->channels;
     out->bits_per_sample = (int)f->dec->bitsPerSample;
-    out->total_frames = (int64_t)f->dec->totalPCMFrameCount;
+    out->total_frames = (int64_t)(f->dec->totalPCMFrameCount / (drflac_uint64)decim);
     return 0;
 }
 
 int64_t ym_flac_read_s16(YmFlac *f, short *pcm, int frames)
 {
-    drflac_uint64 got;
+    int decim;
+    int ch;
     if (!f || !f->dec || !pcm || frames <= 0) return -1;
-    got = drflac_read_pcm_frames_s16(f->dec, (drflac_uint64)frames,
-                                    (drflac_int16 *)pcm);
-    if (f->read_error || audio_reader_error(f->reader)) return -1;
-    return (int64_t)got;
+    decim = f->decim > 0 ? f->decim : 1;
+    ch = (int)f->dec->channels;
+    if (decim == 1 && ch == 2) {
+        drflac_uint64 got = drflac_read_pcm_frames_s16(f->dec, (drflac_uint64)frames,
+                                                       (drflac_int16 *)pcm);
+        if (f->read_error || audio_reader_error(f->reader)) return -1;
+        return (int64_t)got;
+    }
+    if (ch != 1 && ch != 2) return -1;
+    {
+        int out_written = 0;
+        int max_in_chunk = (int)(sizeof(s_decim_tmp) / (sizeof(short) * (size_t)ch));
+        max_in_chunk = (max_in_chunk / decim) * decim;
+        if (max_in_chunk < decim) return -1;
+        while (out_written < frames) {
+            int want_out = frames - out_written;
+            int want_in = want_out * decim;
+            drflac_uint64 got_in;
+            int complete_out;
+            int i;
+            if (want_in > max_in_chunk) want_in = max_in_chunk;
+            got_in = drflac_read_pcm_frames_s16(f->dec, (drflac_uint64)want_in,
+                                                (drflac_int16 *)s_decim_tmp);
+            if (f->read_error || audio_reader_error(f->reader)) return -1;
+            complete_out = (int)(got_in / (drflac_uint64)decim);
+            if (complete_out <= 0) break;
+            if (ch == 2) {
+                for (i = 0; i < complete_out; i++) {
+                    int sl = 0, sr = 0, k;
+                    int base = i * decim * 2;
+                    for (k = 0; k < decim; k++) {
+                        sl += s_decim_tmp[base + k * 2];
+                        sr += s_decim_tmp[base + k * 2 + 1];
+                    }
+                    pcm[(out_written + i) * 2] = (short)((sl + (sl >= 0 ? decim / 2 : -decim / 2)) / decim);
+                    pcm[(out_written + i) * 2 + 1] = (short)((sr + (sr >= 0 ? decim / 2 : -decim / 2)) / decim);
+                }
+            } else {
+                for (i = 0; i < complete_out; i++) {
+                    int sm = 0, k;
+                    int base = i * decim;
+                    short s;
+                    for (k = 0; k < decim; k++) {
+                        sm += s_decim_tmp[base + k];
+                    }
+                    s = (short)((sm + (sm >= 0 ? decim / 2 : -decim / 2)) / decim);
+                    pcm[(out_written + i) * 2] = s;
+                    pcm[(out_written + i) * 2 + 1] = s;
+                }
+            }
+            out_written += complete_out;
+            if ((int)got_in < want_in) break;
+        }
+        return (int64_t)out_written;
+    }
 }
 
 int ym_flac_seek_frame(YmFlac *f, int64_t frame)
 {
+    int decim;
     if (!f || !f->dec || frame < 0 || f->read_error) return -1;
-    return drflac_seek_to_pcm_frame(f->dec, (drflac_uint64)frame) &&
+    decim = f->decim > 0 ? f->decim : 1;
+    return drflac_seek_to_pcm_frame(f->dec, (drflac_uint64)(frame * (int64_t)decim)) &&
            !f->read_error && !audio_reader_error(f->reader) ? 0 : -1;
 }
 

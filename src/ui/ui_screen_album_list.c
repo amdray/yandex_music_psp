@@ -35,6 +35,8 @@ static int s_error = 0;
 static SceUID s_tid = -1;
 static char s_token[256];
 static int s_status_open = 0;  // ждём открытие альбома (album_play)
+static int s_last_cov_start = -1;
+static int s_last_cov_count = -1;
 
 static int album_list_worker(SceSize args, void *argp)
 {
@@ -239,13 +241,21 @@ void ui_screen_album_list_render(void)
     if (end_idx > s_count) {
         end_idx = s_count;
     }
-    // Обложки видимых.
-    for (i = start_idx; i < end_idx; i++) {
-        const ArtistAlbumEntry *a = &s_albums[i];
-        if (a->cover_uri[0] && a->album_id != 0) {
-            cover_manager_request_cover(COVER_ENTITY_ALBUM, a->album_id,
-                                        a->cover_uri, COVER_PRIORITY_VISIBLE,
-                                        "30x30");
+    // Обложки видимых (запрашиваем только при смене диапазона).
+    if (s_last_cov_start != start_idx || s_last_cov_count != s_count) {
+        int prefetch_end = end_idx + 2;
+        if (prefetch_end > s_count) prefetch_end = s_count;
+        s_last_cov_start = start_idx;
+        s_last_cov_count = s_count;
+        for (i = start_idx; i < prefetch_end; i++) {
+            const ArtistAlbumEntry *a = &s_albums[i];
+            if (a->cover_uri[0] && a->album_id != 0) {
+                cover_manager_request_cover(COVER_ENTITY_ALBUM, a->album_id,
+                                            a->cover_uri,
+                                            (i < end_idx) ? COVER_PRIORITY_VISIBLE
+                                                          : COVER_PRIORITY_NEARBY,
+                                            "30x30");
+            }
         }
     }
 

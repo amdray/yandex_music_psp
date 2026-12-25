@@ -13,16 +13,23 @@
 #include "core/logger.h"
 #include "core/fs.h"
 #include "mbedtls/ssl.h"
+#include <zlib.h>
 
 // ------------------------------------------------------------------ helpers
-static int parse_https_url(const char *url, char *host, size_t host_len,
-                           int *out_port, char *path, size_t path_len);
+static int parse_http_url(const char *url, int *out_is_https,
+                          char *host, size_t host_len,
+                          int *out_port, char *path, size_t path_len);
+static int http_extract_location(const char *hdr, int hdr_len,
+                                 const char *base_url,
+                                 char *out_url, size_t out_size);
+static int http_url_is_yandex(const char *url);
 static int parse_http_response(const char *response, int response_size, int *out_status,
                                 const char **out_body, int *out_body_size, int *out_chunked,
-                                int *out_content_length);
+                                int *out_content_length, int *out_gzip);
 static int parse_content_range(const char *response, int response_size,
                                int *out_start, int *out_end, int *out_total);
 static int decode_chunked_body(const char *body, int body_size, char **out_body, int *out_size);
+static int decode_gzip_body(const char *in, int in_size, char **out_body, int *out_size);
 static char *read_tls_response(NetTlsConnection *conn, int initial_capacity, int *out_size);
 static int http_request_length(const char *context, int requested, size_t *out_size);
 static void http_log_large_alloc(const char *context, size_t size);
@@ -51,6 +58,9 @@ static void http_jar_absorb(HttpCookieJar *jar, const char *hdr, int len);
 // endpoints stay well under 2 KB in practice (calibrated 2026-04-03 against
 // data/logs: max observed ~1.5 KB); 8 KB leaves wide margin.
 #define HTTP_STREAM_HDR_BUF_SIZE (8 * 1024)
+#define HTTP_MAX_REDIRECTS 4
+#define HTTP_REDIRECT_URL_MAX 2048
+#define HTTP_GZIP_DECODE_LIMIT (512 * 1024)
 
 // ------------------------------------------------------- request/connection
 
@@ -58,7 +68,7 @@ static void http_jar_absorb(HttpCookieJar *jar, const char *hdr, int len);
 // `accept` is the resolved Accept value; `send_client_header` adds the
 // Yandex desktop-client identifier. Returns 0 on success, -1 if truncated.
 static int http_build_request(char *buf, size_t bufsz, const HttpRequest *req,
-                              const char *host, int port, const char *path,
+                              int is_https, const char *host, int port, const char *path,
                               const char *accept, int payload_length,
                               int send_client_header)
 {
@@ -67,7 +77,7 @@ static int http_build_request(char *buf, size_t bufsz, const HttpRequest *req,
 
     const char *ua = req->user_agent ? req->user_agent : "PSP";
 
-    if (port == 443) {
+    if ((is_https && port == 443) || (!is_https && port == 80)) {
         n = snprintf(buf + off, bufsz - off,
                      "%s %s HTTP/1.1\r\n"
                      "Host: %s\r\n"
@@ -84,8 +94,10 @@ static int http_build_request(char *buf, size_t bufsz, const HttpRequest *req,
     off += (size_t)n;
 
     if (send_client_header) {
+        const char *cli = (req->client_header && req->client_header[0])
+            ? req->client_header : "YandexMusicDesktopAppWindows/5.95.0";
         n = snprintf(buf + off, bufsz - off,
-                     "X-Yandex-Music-Client: YandexMusicDesktopAppWindows/5.95.0\r\n");
+                     "X-Yandex-Music-Client: %s\r\n", cli);
         if (n < 0 || (size_t)n >= bufsz - off) return -1;
         off += (size_t)n;
     }
@@ -110,7 +122,11 @@ static int http_build_request(char *buf, size_t bufsz, const HttpRequest *req,
         off += (size_t)n;
     }
 
-    if (req->identity_encoding) {
+    if (req->accept_gzip && !req->identity_encoding) {
+        n = snprintf(buf + off, bufsz - off, "Accept-Encoding: gzip\r\n");
+        if (n < 0 || (size_t)n >= bufsz - off) return -1;
+        off += (size_t)n;
+    } else if (req->identity_encoding) {
         n = snprintf(buf + off, bufsz - off, "Accept-Encoding: identity\r\n");
         if (n < 0 || (size_t)n >= bufsz - off) return -1;
         off += (size_t)n;
@@ -197,15 +213,22 @@ static int http_open(const HttpRequest *req, const char *accept,
                      int send_client_header, NetTlsConnection *conn)
 {
     char host[128];
-    char path[512];
-    char request_stack[1536];
-    char *request = request_stack;
-    size_t request_cap = sizeof(request_stack);
+    char *path = NULL;
+    char *request = NULL;
+    size_t request_cap = 2048;
+    int is_https = 1;
     int port = 443;
     int payload_length = 0;
 
-    if (parse_https_url(req->url, host, sizeof(host), &port,
-                        path, sizeof(path)) != 0) {
+    path = (char *)malloc(HTTP_REDIRECT_URL_MAX);
+    if (!path) {
+        logLine("http: path alloc failed\n");
+        return -1;
+    }
+
+    if (parse_http_url(req->url, &is_https, host, sizeof(host), &port,
+                       path, HTTP_REDIRECT_URL_MAX) != 0) {
+        free(path);
         logLine("http: bad url\n");
         return -1;
     }
@@ -219,49 +242,55 @@ static int http_open(const HttpRequest *req, const char *accept,
     }
 
     {
-        int connect_rc = net_tls_connect(host, port, conn);
+        int connect_rc = is_https
+            ? net_tls_connect(host, port, conn)
+            : net_tls_connect_plain(host, port, conn);
         if (connect_rc != 0) {
             int mapped = map_tls_connect_error(connect_rc);
-            logLine("http: tls connect failed (%s) rc=%d mapped=%d\n",
-                    host, connect_rc, mapped);
+            free(path);
+            logLine("http: %s connect failed (%s:%d) rc=%d mapped=%d\n",
+                    is_https ? "tls" : "tcp", host, port, connect_rc, mapped);
             return mapped;
         }
     }
 
-    /* Длинные заголовки (cookie паспорта ~2-3 КБ) — в куче; обычные
-     * запросы, как и раньше, целиком на стеке. */
+    /* Request header buffer lives on the heap to keep worker stacks lean
+     * (like_worker/cover_worker have tight 32-64 KB stacks under mbedTLS). */
     {
         size_t extra = 0;
         if (req->extra_headers) extra += strlen(req->extra_headers);
         if (req->cookie_jar && req->cookie_jar->count > 0)
             extra += (size_t)req->cookie_jar->count *
                      (HTTP_JAR_NAME + HTTP_JAR_VALUE + 4) + 16;
-        if (extra > 0) {
-            request_cap = sizeof(request_stack) + extra;
-            request = (char *)malloc(request_cap);
-            if (!request) {
-                logLine("http: request alloc failed %u\n", (unsigned)request_cap);
-                net_tls_disconnect(conn);
-                return -1;
-            }
+        request_cap = 4096 + extra;
+        request = (char *)malloc(request_cap);
+        if (!request) {
+            logLine("http: request alloc failed %u\n", (unsigned)request_cap);
+            free(path);
+            net_tls_disconnect(conn);
+            return -1;
         }
     }
 
-    if (http_build_request(request, request_cap, req, host, port, path,
+    if (http_build_request(request, request_cap, req, is_https, host, port, path,
                            accept, payload_length, send_client_header) != 0) {
         logLine("http: request header too large\n");
-        if (request != request_stack) free(request);
+        free(request);
+        free(path);
         net_tls_disconnect(conn);
         return -1;
     }
+    free(path);
+    path = NULL;
 
     if (http_write_all(conn, request, strlen(request)) != 0) {
         logLine("http: write header failed\n");
-        if (request != request_stack) free(request);
+        free(request);
         net_tls_disconnect(conn);
         return NET_HTTP_ERR_TLS;
     }
-    if (request != request_stack) free(request);
+    free(request);
+    request = NULL;
 
     if (req->method == HTTP_POST && req->payload && payload_length > 0) {
         if (http_write_all(conn, req->payload, (size_t)payload_length) != 0) {
@@ -276,13 +305,15 @@ static int http_open(const HttpRequest *req, const char *accept,
 
 // ------------------------------------------------------------ public: RAM
 
-int http_request(const HttpRequest *req, NetHttpResponse *out)
+static int http_request_once(const HttpRequest *req, NetHttpResponse *out,
+                             char *redirect_out, size_t redirect_cap)
 {
     if (!req || !req->url || !out) {
         return -1;
     }
 
     memset(out, 0, sizeof(*out));
+    if (redirect_out && redirect_cap > 0) redirect_out[0] = '\0';
     if (net_tls_cancel_requested()) return NET_HTTP_STREAM_CANCELLED;
 
     const char *accept = req->accept ? req->accept : "application/json";
@@ -312,20 +343,31 @@ int http_request(const HttpRequest *req, NetHttpResponse *out)
         int body_len = 0;
         int chunked = 0;
         int content_length = -1;
+        int is_gzip = 0;
         int status = 0;
         char *decoded = NULL;
         int decoded_size = 0;
 
         if (parse_http_response(response, response_size, &status, &body_ptr, &body_len,
-                                &chunked, &content_length) != 0) {
+                                &chunked, &content_length, &is_gzip) != 0) {
             logLine("http: parse failed\n");
             goto cleanup;
         }
-        logLine("http: status=%d body_len=%d cl=%d chunked=%d\n",
-                status, body_len, content_length, chunked);
+        logLine("http: status=%d body_len=%d cl=%d chunked=%d gzip=%d\n",
+                status, body_len, content_length, chunked, is_gzip);
         if (req->cookie_jar) {
             http_jar_absorb(req->cookie_jar, response,
                             (int)(body_ptr - response));
+        }
+
+        if (redirect_out && redirect_cap > 0 && req->method == HTTP_GET && !req->cookie_jar &&
+            (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)) {
+            if (http_extract_location(response, (int)(body_ptr - response),
+                                      req->url, redirect_out, redirect_cap) == 0) {
+                out->status_code = status;
+                ret = 0;
+                goto cleanup;
+            }
         }
 
         if (chunked) {
@@ -354,6 +396,18 @@ int http_request(const HttpRequest *req, NetHttpResponse *out)
             out->body_size = (int)alloc_size;
         }
 
+        if (is_gzip && out->body && out->body_size > 0) {
+            char *inflated = NULL;
+            int inflated_size = 0;
+            if (decode_gzip_body(out->body, out->body_size, &inflated, &inflated_size) != 0) {
+                logLine("http: gzip decode failed in_size=%d\n", out->body_size);
+                goto cleanup;
+            }
+            free(out->body);
+            out->body = inflated;
+            out->body_size = inflated_size;
+        }
+
         out->status_code = status;
         out->is_chunked = chunked;
         ret = 0;
@@ -373,6 +427,44 @@ cleanup:
         memset(out, 0, sizeof(*out));
     }
     return ret;
+}
+
+int http_request(const HttpRequest *req, NetHttpResponse *out)
+{
+    HttpRequest cur_req;
+    char *url_buf;
+    char *next_url;
+    int hop;
+    int rc = NET_HTTP_ERR_PROTOCOL;
+
+    if (!req || !req->url || !out) return -1;
+    url_buf = (char *)malloc((size_t)HTTP_REDIRECT_URL_MAX * 2);
+    if (!url_buf) return -1;
+    next_url = url_buf + HTTP_REDIRECT_URL_MAX;
+
+    cur_req = *req;
+    for (hop = 0; hop <= HTTP_MAX_REDIRECTS; hop++) {
+        next_url[0] = '\0';
+        rc = http_request_once(&cur_req, out,
+                               hop < HTTP_MAX_REDIRECTS ? next_url : NULL,
+                               HTTP_REDIRECT_URL_MAX);
+        if (rc != 0 || next_url[0] == '\0') {
+            free(url_buf);
+            return rc;
+        }
+        net_http_response_free(out);
+        memcpy(url_buf, next_url, HTTP_REDIRECT_URL_MAX);
+        url_buf[HTTP_REDIRECT_URL_MAX - 1] = '\0';
+        cur_req.url = url_buf;
+        if (!http_url_is_yandex(url_buf)) {
+            cur_req.token = NULL;
+            cur_req.no_client_header = 1;
+            cur_req.client_header = NULL;
+        }
+        logLine("http: redirect #%d -> %s\n", hop + 1, url_buf);
+    }
+    free(url_buf);
+    return NET_HTTP_ERR_PROTOCOL;
 }
 
 // -------------------------------------------------------- public: streaming
@@ -425,7 +517,8 @@ static int stream_emit(const char *data, int size, void *user)
     return 0;
 }
 
-int http_stream(const HttpRequest *req, const HttpSink *sink)
+static int http_stream_once(const HttpRequest *req, const HttpSink *sink,
+                            char *redirect_out, size_t redirect_cap)
 {
     if (!req || !req->url || !sink) {
         return -1;
@@ -433,6 +526,7 @@ int http_stream(const HttpRequest *req, const HttpSink *sink)
     if (!sink->file_path && !sink->on_chunk && !sink->on_progress) {
         return -1;   // nowhere to put the body
     }
+    if (redirect_out && redirect_cap > 0) redirect_out[0] = '\0';
 
     const char *accept = req->accept ? req->accept : "*/*";
 
@@ -495,12 +589,21 @@ int http_stream(const HttpRequest *req, const HttpSink *sink)
     }
 
     if (parse_http_response(hdr_buf, hdr_len, &status, &body_ptr, &body_len,
-                            &chunked, &content_length) != 0) {
+                            &chunked, &content_length, NULL) != 0) {
         logLine("http: stream header parse failed\n");
         goto cleanup;
     }
     logLine("http: stream status=%d chunked=%d cl=%d tail=%d\n",
             status, chunked, content_length, body_len);
+
+    if (redirect_out && redirect_cap > 0 && req->method == HTTP_GET &&
+        (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)) {
+        if (http_extract_location(hdr_buf, (int)(body_ptr - hdr_buf),
+                                  req->url, redirect_out, redirect_cap) == 0) {
+            ret = 0;
+            goto cleanup;
+        }
+    }
 
     if (status < 200 || status >= 300) {
         logLine("http: stream bad status %d\n", status);
@@ -512,7 +615,7 @@ int http_stream(const HttpRequest *req, const HttpSink *sink)
         int range_end = -1;
         int range_total = -1;
         if (status == 200 && req->range_start == 0 &&
-            req->range_total > 0 && content_length == req->range_total) {
+            (req->range_total == 0 || content_length == req->range_total)) {
             /* A server may legally ignore Range. Starting at zero remains
              * safe: the cache layer verifies the existing prefix bytewise. */
             progress_base = 0;
@@ -581,25 +684,31 @@ int http_stream(const HttpRequest *req, const HttpSink *sink)
         }
     }
 
+    char *read_buf = (char *)malloc(8192);
+    if (!read_buf) {
+        logLine("http: stream read_buf alloc failed\n");
+        goto cleanup;
+    }
+
     if (chunked) {
         int st_state = HTTP_STREAM_STATE_CHUNK_SIZE_LINE;
         int chunk_remaining = 0;
         char chunk_line[64];
         int chunk_line_len = 0;
         int stream_done = 0;
-        char read_buf[8192];
 
         if (body_len > 0) {
             if (stream_chunked_consume(body_ptr, body_len, stream_emit, &emit,
                                        &st_state, &chunk_remaining,
                                        chunk_line, &chunk_line_len, &stream_done) != 0) {
                 logLine("http: stream chunk decode failed (header tail)\n");
+                free(read_buf);
                 goto cleanup;
             }
         }
 
         while (!stream_done) {
-            int err = net_tls_read(&conn, (unsigned char *)read_buf, sizeof(read_buf));
+            int err = net_tls_read(&conn, (unsigned char *)read_buf, 8192);
             if (err == 0 || err == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
                 break;
             }
@@ -611,23 +720,26 @@ int http_stream(const HttpRequest *req, const HttpSink *sink)
                 }
                 logLine("http: stream body read failed %d\n", err);
                 ret = NET_HTTP_ERR_TLS;
+                free(read_buf);
                 goto cleanup;
             }
             if (stream_chunked_consume(read_buf, err, stream_emit, &emit,
                                        &st_state, &chunk_remaining,
                                        chunk_line, &chunk_line_len, &stream_done) != 0) {
                 logLine("http: stream chunk decode failed (len=%d)\n", err);
+                free(read_buf);
                 goto cleanup;
             }
         }
 
         if (!stream_done) {
             logLine("http: stream terminated before terminal chunk\n");
+            free(read_buf);
             goto cleanup;
         }
+        free(read_buf);
         ret = 0;
     } else {
-        char read_buf[8192];
 
         // Body bytes already present in the header buffer.
         if (body_len > 0) {
@@ -640,12 +752,13 @@ int http_stream(const HttpRequest *req, const HttpSink *sink)
                 if (rc == NET_HTTP_STREAM_CANCELLED) {
                     ret = NET_HTTP_STREAM_CANCELLED;
                 }
+                free(read_buf);
                 goto cleanup;
             }
         }
 
         while (content_length < 0 || emit.total < content_length) {
-            int want = (int)sizeof(read_buf);
+            int want = 8192;
             if (content_length >= 0) {
                 int remain = content_length - emit.total;
                 if (remain < want) {
@@ -664,6 +777,7 @@ int http_stream(const HttpRequest *req, const HttpSink *sink)
                 }
                 logLine("http: stream body read failed %d\n", err);
                 ret = NET_HTTP_ERR_TLS;
+                free(read_buf);
                 goto cleanup;
             }
             int rc = stream_emit(read_buf, err, &emit);
@@ -671,10 +785,12 @@ int http_stream(const HttpRequest *req, const HttpSink *sink)
                 if (rc == NET_HTTP_STREAM_CANCELLED) {
                     ret = NET_HTTP_STREAM_CANCELLED;
                 }
+                free(read_buf);
                 goto cleanup;
             }
         }
 
+        free(read_buf);
         if (content_length >= 0 && emit.total < content_length) {
             logLine("http: stream incomplete %d/%d\n", emit.total, content_length);
             ret = NET_HTTP_ERR_TLS;
@@ -697,6 +813,43 @@ cleanup:
     free(hdr_buf);
     net_tls_disconnect(&conn);
     return ret;
+}
+
+int http_stream(const HttpRequest *req, const HttpSink *sink)
+{
+    HttpRequest cur_req;
+    char *url_buf;
+    char *next_url;
+    int hop;
+    int rc = NET_HTTP_ERR_PROTOCOL;
+
+    if (!req || !req->url || !sink) return -1;
+    url_buf = (char *)malloc((size_t)HTTP_REDIRECT_URL_MAX * 2);
+    if (!url_buf) return -1;
+    next_url = url_buf + HTTP_REDIRECT_URL_MAX;
+
+    cur_req = *req;
+    for (hop = 0; hop <= HTTP_MAX_REDIRECTS; hop++) {
+        next_url[0] = '\0';
+        rc = http_stream_once(&cur_req, sink,
+                              hop < HTTP_MAX_REDIRECTS ? next_url : NULL,
+                              HTTP_REDIRECT_URL_MAX);
+        if (rc != 0 || next_url[0] == '\0') {
+            free(url_buf);
+            return rc;
+        }
+        memcpy(url_buf, next_url, HTTP_REDIRECT_URL_MAX);
+        url_buf[HTTP_REDIRECT_URL_MAX - 1] = '\0';
+        cur_req.url = url_buf;
+        if (!http_url_is_yandex(url_buf)) {
+            cur_req.token = NULL;
+            cur_req.no_client_header = 1;
+            cur_req.client_header = NULL;
+        }
+        logLine("http: stream redirect #%d -> %s\n", hop + 1, url_buf);
+    }
+    free(url_buf);
+    return NET_HTTP_ERR_PROTOCOL;
 }
 
 void net_http_response_free(NetHttpResponse *response)
@@ -822,8 +975,9 @@ static void http_jar_absorb(HttpCookieJar *jar, const char *hdr, int len)
 
 // ============================================================ helper bodies
 
-static int parse_https_url(const char *url, char *host, size_t host_len,
-                           int *out_port, char *path, size_t path_len)
+static int parse_http_url(const char *url, int *out_is_https,
+                          char *host, size_t host_len,
+                          int *out_port, char *path, size_t path_len)
 {
     const char *p = url;
     const char *slash;
@@ -832,14 +986,25 @@ static int parse_https_url(const char *url, char *host, size_t host_len,
     char *port_end;
     long parsed_port;
     size_t host_size;
+    int is_https = 1;
 
-    if (!out_port || strncmp(p, "https://", 8) != 0) {
+    if (!url || !out_port) {
         return -1;
     }
-    p += 8;
+    if (strncmp(p, "https://", 8) == 0) {
+        is_https = 1;
+        p += 8;
+    } else if (strncmp(p, "http://", 7) == 0) {
+        is_https = 0;
+        p += 7;
+    } else {
+        return -1;
+    }
+    if (out_is_https) *out_is_https = is_https;
+
     slash = strchr(p, '/');
     if (!slash) {
-        return -1;
+        slash = p + strlen(p);
     }
     colon = memchr(p, ':', (size_t)(slash - p));
     host_size = colon ? (size_t)(colon - p) : (size_t)(slash - p);
@@ -849,7 +1014,7 @@ static int parse_https_url(const char *url, char *host, size_t host_len,
     memcpy(host, p, host_size);
     host[host_size] = '\0';
 
-    *out_port = 443;
+    *out_port = is_https ? 443 : 80;
     if (colon) {
         port_text = colon + 1;
         if (port_text == slash) return -1;
@@ -860,16 +1025,106 @@ static int parse_https_url(const char *url, char *host, size_t host_len,
         *out_port = (int)parsed_port;
     }
 
-    if (strlen(slash) + 1 > path_len) {
-        return -1;
+    if (*slash == '\0') {
+        if (path_len < 2) return -1;
+        strcpy(path, "/");
+    } else {
+        if (strlen(slash) + 1 > path_len) {
+            return -1;
+        }
+        strcpy(path, slash);
     }
-    strcpy(path, slash);
     return 0;
+}
+
+static int http_url_is_yandex(const char *url)
+{
+    char host[128];
+    char path[16];
+    int port = 443;
+    int is_https = 1;
+    size_t hlen;
+    if (!url) return 0;
+    if (parse_http_url(url, &is_https, host, sizeof(host), &port, path, sizeof(path)) != 0) {
+        /* Try with larger path scratch if path > 15 */
+        const char *p = url;
+        const char *s;
+        const char *c;
+        if (strncmp(p, "https://", 8) == 0) p += 8;
+        else if (strncmp(p, "http://", 7) == 0) p += 7;
+        else return 0;
+        s = strchr(p, '/');
+        if (!s) s = p + strlen(p);
+        c = memchr(p, ':', (size_t)(s - p));
+        hlen = c ? (size_t)(c - p) : (size_t)(s - p);
+        if (hlen == 0 || hlen >= sizeof(host)) return 0;
+        memcpy(host, p, hlen);
+        host[hlen] = '\0';
+    }
+    hlen = strlen(host);
+    if (hlen >= 11 && strcasecmp(host + hlen - 11, ".yandex.net") == 0) return 1;
+    if (hlen >= 10 && strcasecmp(host + hlen - 10, ".yandex.ru") == 0) return 1;
+    return 0;
+}
+
+static int http_extract_location(const char *hdr, int hdr_len,
+                                 const char *base_url,
+                                 char *out_url, size_t out_size)
+{
+    const char *p = hdr;
+    const char *end = hdr + hdr_len;
+    if (!hdr || hdr_len <= 0 || !out_url || out_size == 0) return -1;
+    out_url[0] = '\0';
+
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        const char *le = nl ? nl : end;
+        const char *lt = le;
+        if (lt > p && lt[-1] == '\r') lt--;
+        if (lt - p > 9 && strncasecmp(p, "Location:", 9) == 0) {
+            const char *v = p + 9;
+            size_t vlen;
+            while (v < lt && (*v == ' ' || *v == '\t')) v++;
+            while (lt > v && (lt[-1] == ' ' || lt[-1] == '\t')) lt--;
+            vlen = (size_t)(lt - v);
+            if (vlen == 0) return -1;
+            if ((vlen >= 8 && strncasecmp(v, "https://", 8) == 0) ||
+                (vlen >= 7 && strncasecmp(v, "http://", 7) == 0)) {
+                if (vlen + 1 > out_size) return -1;
+                memcpy(out_url, v, vlen);
+                out_url[vlen] = '\0';
+                return 0;
+            }
+            if (vlen >= 2 && v[0] == '/' && v[1] == '/') {
+                const char *scheme = (base_url && strncmp(base_url, "http://", 7) == 0)
+                    ? "http:" : "https:";
+                int n = snprintf(out_url, out_size, "%s%.*s", scheme, (int)vlen, v);
+                return (n > 0 && (size_t)n < out_size) ? 0 : -1;
+            }
+            if (v[0] == '/' && base_url) {
+                const char *bp = base_url;
+                const char *scheme = "https://";
+                const char *slash;
+                int n;
+                if (strncmp(bp, "https://", 8) == 0) { scheme = "https://"; bp += 8; }
+                else if (strncmp(bp, "http://", 7) == 0) { scheme = "http://"; bp += 7; }
+                else return -1;
+                slash = strchr(bp, '/');
+                if (!slash) slash = bp + strlen(bp);
+                n = snprintf(out_url, out_size, "%s%.*s%.*s",
+                             scheme, (int)(slash - bp), bp, (int)vlen, v);
+                return (n > 0 && (size_t)n < out_size) ? 0 : -1;
+            }
+            return -1;
+        }
+        p = nl ? nl + 1 : end;
+    }
+    return -1;
 }
 
 static int parse_http_response(const char *response, int response_size, int *out_status,
                                 const char **out_body, int *out_body_size, int *out_chunked,
-                                int *out_content_length)
+                                int *out_content_length, int *out_gzip)
 {
     const char *p;
     const char *end;
@@ -877,6 +1132,7 @@ static int parse_http_response(const char *response, int response_size, int *out
     int status = 0;
     int chunked = 0;
     int content_length = -1;
+    int is_gzip = 0;
 
     if (!response || response_size <= 0) {
         return -1;
@@ -906,18 +1162,30 @@ static int parse_http_response(const char *response, int response_size, int *out
         len = (size_t)(next - p);
         if (len > 0) {
             if (len >= 17 && strncasecmp(p, "Transfer-Encoding", 17) == 0) {
-                const char *value = strchr(p, ':');
+                const char *value = memchr(p, ':', len);
                 if (value) {
                     value++;
-                    while (*value == ' ' || *value == '\t') {
+                    while (value < next && (*value == ' ' || *value == '\t')) {
                         value++;
                     }
-                    if (strstr(value, "chunked")) {
+                    if (next - value >= 7 && strncasecmp(value, "chunked", 7) == 0) {
                         chunked = 1;
                     }
                 }
+            } else if (len >= 16 && strncasecmp(p, "Content-Encoding", 16) == 0) {
+                const char *value = memchr(p, ':', len);
+                if (value) {
+                    value++;
+                    while (value < next && (*value == ' ' || *value == '\t')) {
+                        value++;
+                    }
+                    if ((next - value >= 4 && strncasecmp(value, "gzip", 4) == 0) ||
+                        (next - value >= 6 && strncasecmp(value, "x-gzip", 6) == 0)) {
+                        is_gzip = 1;
+                    }
+                }
             } else if (len >= 14 && strncasecmp(p, "Content-Length", 14) == 0) {
-                const char *value = strchr(p, ':');
+                const char *value = memchr(p, ':', len);
                 if (value) {
                     content_length = atoi(value + 1);
                 }
@@ -944,6 +1212,9 @@ static int parse_http_response(const char *response, int response_size, int *out
     }
     if (out_content_length) {
         *out_content_length = content_length;
+    }
+    if (out_gzip) {
+        *out_gzip = is_gzip;
     }
     return 0;
 }
@@ -1108,12 +1379,82 @@ static int decode_chunked_body(const char *body, int body_size, char **out_body,
     return 0;
 }
 
+static int decode_gzip_body(const char *in, int in_size, char **out_body, int *out_size)
+{
+    z_stream strm;
+    int cap;
+    char *out;
+    int zrc;
+
+    if (!in || in_size <= 0 || !out_body || !out_size) return -1;
+    memset(&strm, 0, sizeof(strm));
+    if (inflateInit2(&strm, 16 + MAX_WBITS) != Z_OK) {
+        return -1;
+    }
+
+    cap = in_size * 4;
+    if (cap < 4096) cap = 4096;
+    if (cap > HTTP_GZIP_DECODE_LIMIT) cap = HTTP_GZIP_DECODE_LIMIT;
+    out = (char *)malloc((size_t)cap + 1);
+    if (!out) {
+        inflateEnd(&strm);
+        return -1;
+    }
+
+    strm.next_in = (Bytef *)in;
+    strm.avail_in = (uInt)in_size;
+
+    for (;;) {
+        if ((int)strm.total_out >= cap) {
+            int ncap = cap * 2;
+            char *next;
+            if (ncap > HTTP_GZIP_DECODE_LIMIT) ncap = HTTP_GZIP_DECODE_LIMIT;
+            if (ncap <= cap) {
+                free(out);
+                inflateEnd(&strm);
+                return -1;
+            }
+            next = (char *)realloc(out, (size_t)ncap + 1);
+            if (!next) {
+                free(out);
+                inflateEnd(&strm);
+                return -1;
+            }
+            out = next;
+            cap = ncap;
+        }
+        strm.next_out = (Bytef *)(out + strm.total_out);
+        strm.avail_out = (uInt)(cap - (int)strm.total_out);
+        zrc = inflate(&strm, Z_NO_FLUSH);
+        if (zrc == Z_STREAM_END) {
+            break;
+        }
+        if (zrc != Z_OK) {
+            free(out);
+            inflateEnd(&strm);
+            return -1;
+        }
+        if (strm.avail_in == 0 && strm.avail_out > 0) {
+            free(out);
+            inflateEnd(&strm);
+            return -1;
+        }
+    }
+
+    out[strm.total_out] = '\0';
+    *out_body = out;
+    *out_size = (int)strm.total_out;
+    inflateEnd(&strm);
+    return 0;
+}
+
 static char *read_tls_response(NetTlsConnection *conn, int initial_capacity, int *out_size)
 {
     char *buffer = NULL;
     int capacity = initial_capacity;
     int size = 0;
     int headers_done = 0;
+    int header_size = 0;
     int content_length = -1;
     int is_chunked = 0;
 
@@ -1132,29 +1473,20 @@ static char *read_tls_response(NetTlsConnection *conn, int initial_capacity, int
     while (1) {
         /* Stop reading if we have received all body bytes per Content-Length. */
         if (headers_done && !is_chunked && content_length >= 0) {
-            const char *header_end = strstr(buffer, "\r\n\r\n");
-            if (header_end) {
-                int header_size = (int)(header_end + 4 - buffer);
-                int body_received = size - header_size;
-                if (body_received >= content_length) {
-                    break;
-                }
+            int body_received = size - header_size;
+            if (body_received >= content_length) {
+                break;
             }
         }
 
-        /* Stop reading if chunked transfer is complete.
-         * The terminal chunk is "0\r\n\r\n" (or "0\r\n" + trailers + "\r\n").
-         * We search for "\r\n0\r\n\r\n" after the header block, which marks
-         * the end of all data chunks. storage.mds.yandex.net uses chunked
-         * encoding and keeps the connection alive, so without this check
-         * read_tls_response blocks forever waiting for PEER_CLOSE_NOTIFY. */
+        /* Binary-safe terminal chunk check (works for both JSON and gzip!). */
         if (headers_done && is_chunked) {
-            const char *hdr_end = strstr(buffer, "\r\n\r\n");
-            if (hdr_end) {
-                const char *body = hdr_end + 4;
-                if (strstr(body, "\r\n0\r\n\r\n")) {
-                    break;
-                }
+            int body_received = size - header_size;
+            if ((body_received >= 7 &&
+                 memcmp(buffer + size - 7, "\r\n0\r\n\r\n", 7) == 0) ||
+                (body_received == 5 &&
+                 memcmp(buffer + header_size, "0\r\n\r\n", 5) == 0)) {
+                break;
             }
         }
 
@@ -1173,21 +1505,25 @@ static char *read_tls_response(NetTlsConnection *conn, int initial_capacity, int
         size += read;
         buffer[size] = '\0';
 
-        /* After headers arrive, parse content-length/chunked once. */
+        /* After headers arrive, parse content-length/chunked once (bounded to headers). */
         if (!headers_done) {
-            if (strstr(buffer, "\r\n\r\n")) {
+            const char *hdr_end = strstr(buffer, "\r\n\r\n");
+            if (hdr_end) {
                 headers_done = 1;
-                /* HTTP headers are case-insensitive but Yandex servers send
-                 * standard casing, so strstr is sufficient here. */
+                header_size = (int)(hdr_end + 4 - buffer);
                 const char *cl = strstr(buffer, "Content-Length:");
-                if (!cl) cl = strstr(buffer, "content-length:");
-                if (cl) {
+                if (!cl || cl > hdr_end) cl = strstr(buffer, "content-length:");
+                if (cl && cl < hdr_end) {
                     content_length = atoi(cl + 15);
                 }
                 const char *te = strstr(buffer, "Transfer-Encoding:");
-                if (!te) te = strstr(buffer, "transfer-encoding:");
-                if (te && strstr(te, "chunked")) {
-                    is_chunked = 1;
+                if (!te || te > hdr_end) te = strstr(buffer, "transfer-encoding:");
+                if (te && te < hdr_end) {
+                    const char *te_end = strstr(te, "\r\n");
+                    const char *ck = strstr(te, "chunked");
+                    if (ck && te_end && ck < te_end) {
+                        is_chunked = 1;
+                    }
                 }
             }
         }

@@ -28,6 +28,7 @@ typedef struct {
     int              channels;
     int              bitrate_kbps;
     int              bits_per_sample;
+    int              is_uncensored;
     char             codec[8];
     char             track_id[40];
     char             title[128];

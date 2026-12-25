@@ -82,40 +82,49 @@ void ui_common_draw_marquee(float x, float y, float max_width,
 static void draw_marquee_font_content(TextFont font,
                                       float x, float y, float max_width,
                                       const char *text, u32 text_color,
-                                      const char *icon_name, u32 icon_color,
+                                      const char *icon1_name, u32 icon1_color,
+                                      const char *icon2_name, u32 icon2_color,
                                       int icon_y_offset,
                                       const char *suffix, u32 suffix_color,
                                       u64 start_us, u64 now_us)
 {
     float text_width;
     float separator_width;
-    float icon_offset = 0.0f;
+    float icon1_offset = 0.0f;
+    float icon2_offset = 0.0f;
     float suffix_offset = 0.0f;
     float suffix_width = 0.0f;
     float content_width;
     float offset;
     float first_x;
-    int icon_width = 0;
-    int icon_height = 0;
-    int icon_y = 0;
+    int icon1_w = 0, icon1_h = 0, icon1_y = 0;
+    int icon2_w = 0, icon2_h = 0, icon2_y = 0;
+    int line_height;
     int copies;
     int i;
 
     if (!text || !text[0] || max_width <= 0.0f) {
         return;
     }
+    line_height = text_line_height_font(font);
     text_width = text_measure_width_font(font, text);
     separator_width = text_measure_width_font(font, " ");
     content_width = text_width;
-    if (icon_name && icon_name[0] &&
-        ui_icon_atlas_get_size(icon_name, &icon_width, &icon_height) == 0) {
-        int line_height = text_line_height_font(font);
-        icon_offset = content_width + separator_width + 1.0f;
-        content_width = icon_offset + (float)icon_width;
-        icon_y = (int)(y + (float)(line_height - icon_height) * 0.5f) +
-                 icon_y_offset;
+    if (icon1_name && icon1_name[0] &&
+        ui_icon_atlas_get_size(icon1_name, &icon1_w, &icon1_h) == 0) {
+        icon1_offset = content_width + separator_width + 1.0f;
+        content_width = icon1_offset + (float)icon1_w;
+        icon1_y = (int)(y + (float)(line_height - icon1_h) * 0.5f) + icon_y_offset;
     } else {
-        icon_name = NULL;
+        icon1_name = NULL;
+    }
+    if (icon2_name && icon2_name[0] &&
+        ui_icon_atlas_get_size(icon2_name, &icon2_w, &icon2_h) == 0) {
+        icon2_offset = content_width + (icon1_name ? 3.0f : (separator_width + 1.0f));
+        content_width = icon2_offset + (float)icon2_w;
+        icon2_y = (int)(y + (float)(line_height - icon2_h) * 0.5f) + icon_y_offset;
+    } else {
+        icon2_name = NULL;
     }
     if (suffix && suffix[0]) {
         suffix_width = text_measure_width_font(font, suffix);
@@ -124,9 +133,13 @@ static void draw_marquee_font_content(TextFont font,
     }
     if (content_width <= max_width) {
         text_render_font(font, x, y, text, text_color);
-        if (icon_name) {
-            ui_icon_atlas_draw(icon_name, (int)(x + icon_offset), icon_y,
-                               icon_color);
+        if (icon1_name) {
+            ui_icon_atlas_draw(icon1_name, (int)(x + icon1_offset), icon1_y,
+                               icon1_color);
+        }
+        if (icon2_name) {
+            ui_icon_atlas_draw(icon2_name, (int)(x + icon2_offset), icon2_y,
+                               icon2_color);
         }
         if (suffix_width > 0.0f) {
             text_render_font(font, x + suffix_offset, y,
@@ -151,12 +164,20 @@ static void draw_marquee_font_content(TextFont font,
             text_render_window_font(font, text_draw_x, y, text, text_color,
                                     text_skip, text_budget);
         }
-        if (icon_name) {
-            float icon_abs_x = copy_x + icon_offset;
-            if (icon_abs_x + (float)icon_width > x &&
+        if (icon1_name) {
+            float icon_abs_x = copy_x + icon1_offset;
+            if (icon_abs_x + (float)icon1_w > x &&
                 icon_abs_x < x + max_width) {
-                ui_icon_atlas_draw(icon_name, (int)icon_abs_x, icon_y,
-                                   icon_color);
+                ui_icon_atlas_draw(icon1_name, (int)icon_abs_x, icon1_y,
+                                   icon1_color);
+            }
+        }
+        if (icon2_name) {
+            float icon_abs_x = copy_x + icon2_offset;
+            if (icon_abs_x + (float)icon2_w > x &&
+                icon_abs_x < x + max_width) {
+                ui_icon_atlas_draw(icon2_name, (int)icon_abs_x, icon2_y,
+                                   icon2_color);
             }
         }
         if (suffix_width > 0.0f) {
@@ -184,7 +205,7 @@ void ui_common_draw_marquee_font(TextFont font,
                                  u64 start_us, u64 now_us)
 {
     draw_marquee_font_content(font, x, y, max_width, text, text_color,
-                              NULL, 0, 0, suffix, suffix_color,
+                              NULL, 0, NULL, 0, 0, suffix, suffix_color,
                               start_us, now_us);
 }
 
@@ -197,8 +218,23 @@ void ui_common_draw_marquee_font_icon(TextFont font,
                                       u64 start_us, u64 now_us)
 {
     draw_marquee_font_content(font, x, y, max_width, text, text_color,
-                              icon_name, icon_color, icon_y_offset,
+                              icon_name, icon_color, NULL, 0, icon_y_offset,
                               suffix, suffix_color,
+                              start_us, now_us);
+}
+
+void ui_common_draw_marquee_font_icons(TextFont font,
+                                       float x, float y, float max_width,
+                                       const char *text, u32 text_color,
+                                       const char *icon1_name, u32 icon1_color,
+                                       const char *icon2_name, u32 icon2_color,
+                                       int icon_y_offset,
+                                       const char *suffix, u32 suffix_color,
+                                       u64 start_us, u64 now_us)
+{
+    draw_marquee_font_content(font, x, y, max_width, text, text_color,
+                              icon1_name, icon1_color, icon2_name, icon2_color,
+                              icon_y_offset, suffix, suffix_color,
                               start_us, now_us);
 }
 

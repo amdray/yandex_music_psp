@@ -506,11 +506,18 @@ void ui_screen_device_login_render(const AppState *state)
         text_render_clipped(16.0f, 172.0f, s_msg, UI_COLOR_ERROR, text_w);
     }
     if (s_result != 0) {
-        text_render_clipped(16.0f, 230.0f,
+        text_render_clipped(16.0f, 224.0f,
                             locale_get(s_mode ? LOCALE_LOGIN_TO_QR : LOCALE_LOGIN_TO_CODE),
                             UI_COLOR_INACTIVE, text_w);
         if (s_result == -1) {
-            text_render_clipped(16.0f, 246.0f, locale_get(LOCALE_LOGIN_RETRY_PROMPT),
+            text_render_clipped(16.0f, 240.0f, locale_get(LOCALE_LOGIN_RETRY_PROMPT),
+                                UI_COLOR_INACTIVE, text_w);
+            text_render_clipped(16.0f, 254.0f,
+                                "O: \xD0\x9F\xD1\x80\xD0\xBE\xD0\xBF\xD1\x83\xD1\x81\xD1\x82\xD0\xB8\xD1\x82\xD1\x8C (\xD0\xBE\xD1\x84\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD)",
+                                UI_COLOR_INACTIVE, text_w);
+        } else {
+            text_render_clipped(16.0f, 242.0f,
+                                "O: \xD0\x9F\xD1\x80\xD0\xBE\xD0\xBF\xD1\x83\xD1\x81\xD1\x82\xD0\xB8\xD1\x82\xD1\x8C (\xD0\xBE\xD1\x84\xD0\xBB\xD0\xB0\xD0\xB9\xD0\xBD)",
                                 UI_COLOR_INACTIVE, text_w);
         }
     }

@@ -34,6 +34,14 @@ void ui_common_draw_marquee_font_icon(TextFont font,
                                       int icon_y_offset,
                                       const char *suffix, u32 suffix_color,
                                       u64 start_us, u64 now_us);
+void ui_common_draw_marquee_font_icons(TextFont font,
+                                       float x, float y, float max_width,
+                                       const char *text, u32 text_color,
+                                       const char *icon1_name, u32 icon1_color,
+                                       const char *icon2_name, u32 icon2_color,
+                                       int icon_y_offset,
+                                       const char *suffix, u32 suffix_color,
+                                       u64 start_us, u64 now_us);
 
 // Имя пресета эквалайзера (локализовано) + тост «EQ: ...» на 2.5 c
 // после смены (кнопка ♪ или экран). Рисовать каждый кадр поверх всего.

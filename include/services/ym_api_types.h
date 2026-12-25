@@ -24,13 +24,14 @@ typedef struct {
 } YmApiContext;
 
 typedef struct {
-    char url[512];
+    char url[1024];
     char codec[16];
     char transport[16];
     int bitrate_kbps;
     AudioQuality quality;
     int encrypted;                 /* 1 = transport encraw, поток AES-128-CTR */
     unsigned char aes_key[16];     /* ключ из downloadInfo.key (hex), nonce = 0 */
+    int is_uncensored;             /* 1 = источник «ЛЮДСКОЕ» (чужой хост, без OAuth) */
 } YmDownloadVariant;
 
 typedef enum {

@@ -25,6 +25,7 @@ typedef struct {
     unsigned long long recv_deadline_us;
     unsigned long long send_deadline_us;
     int close_notify_active;
+    int is_plain;
 } NetTlsConnection;
 
 /* Stable transport categories propagated through HTTP.  mbedTLS native error
@@ -47,6 +48,7 @@ int net_tls_config_is_ready(void);
 // port: порт (обычно 443)
 // out_conn: выходной контекст соединения
 int net_tls_connect(const char *hostname, int port, NetTlsConnection *out_conn);
+int net_tls_connect_plain(const char *hostname, int port, NetTlsConnection *out_conn);
 void net_tls_disconnect(NetTlsConnection *conn);
 int net_tls_connection_is_current(const NetTlsConnection *conn);
 

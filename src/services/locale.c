@@ -41,6 +41,7 @@ static const char *s_locale_strings[LOCALE_COUNT][LOCALE_LANG_COUNT] = {
     [LOCALE_SETTINGS_DIAGNOSTICS] = { "Diagnostics", "Диагностика" },
     [LOCALE_MENU_AUDIO_QUALITY] = { "Quality", "Качество" },
     [LOCALE_MENU_AUDIO_CODEC] = { "Codec", "Кодек" },
+    [LOCALE_MENU_UNCENSORED] = { "Anti-censorship", "Антицензура" },
     [LOCALE_MENU_RETAIN_DOWNLOADS] = { "Keep downloaded tracks", "Сохранять скачанные треки" },
     [LOCALE_MENU_AUTOPLAY] = { "Autoplay on startup", "Автозапуск трека" },
     [LOCALE_MENU_SPEED_TEST] = { "Speed Test", "Тест скорости" },
@@ -198,6 +199,48 @@ static const char *s_locale_strings[LOCALE_COUNT][LOCALE_LANG_COUNT] = {
     [LOCALE_LOGIN_QR_LEFT]      = { "QR refresh in %d s (check %d)", "Обновление QR: %d с (проверка %d)" },
     [LOCALE_LOGIN_TO_CODE]      = { "Triangle: login by code", "Треугольник: вход по коду" },
     [LOCALE_LOGIN_TO_QR]        = { "Triangle: login by QR", "Треугольник: вход по QR" },
+
+    // Lyrics & new sections
+    [LOCALE_MENU_LYRICS]        = { "Lyrics", "Тексты песен" },
+    [LOCALE_LYRICS_MODE_ON]     = { "On (X)", "Вкл (кнопка X)" },
+    [LOCALE_LYRICS_MODE_ALWAYS] = { "Always", "Всегда" },
+    [LOCALE_LYRICS_TITLE]       = { "Lyrics", "Текст песни" },
+    [LOCALE_LYRICS_LOADING]     = { "Loading lyrics...", "Загрузка текста..." },
+    [LOCALE_LYRICS_NOT_FOUND]   = { "No lyrics found", "Текст не найден" },
+    [LOCALE_HELP_LYRICS]        = { "Lyrics (in player)", "Текст песни (в плеере)" },
+    [LOCALE_HELP_WAVES]         = { "Track waves (in player)", "Волны по треку (в плеере)" },
+
+    [LOCALE_MENU_DISCOVER]      = { "Discover", "Обзор" },
+    [LOCALE_SCREEN_DISCOVER]    = { "Discover", "Обзор" },
+    [LOCALE_TAB_FOR_YOU]        = { "For you", "Для вас" },
+    [LOCALE_TAB_CHART]          = { "Chart", "Чарт" },
+    [LOCALE_TAB_NEW_RELEASES]   = { "New", "Новинки" },
+    [LOCALE_TAB_EDITORIAL]      = { "Mixes", "Подборки" },
+
+    [LOCALE_SCREEN_WAVES]       = { "Waves", "Волны" },
+    [LOCALE_TAB_GENRES]         = { "Genres", "Жанры" },
+    [LOCALE_TAB_FAV_WAVES]      = { "Favorites", "Избранные" },
+    [LOCALE_WAVES_FAV_EMPTY]    = { "No favorite waves. Press Triangle on any wave.", "Нет избранных волн. Нажми Треугольник на любой волне." },
+    [LOCALE_WAVES_HINT]         = { "X: play  /\\: favorite  L/R: tab", "X: играть  /\\: в избранное  L/R: вкладка" },
+
+    [LOCALE_MENU_LYUDSKOE]      = { "LYUDSKOE", "ЛЮДСКОЕ" },
+    [LOCALE_SCREEN_LYUDSKOE]    = { "LYUDSKOE (Uncensored)", "ЛЮДСКОЕ (Без цензуры)" },
+    [LOCALE_LYUDSKOE_PAGE]      = { "Page", "Стр." },
+    [LOCALE_LYUDSKOE_SHUFFLE_HINT] = { "[]: random mix  L/R: page", "[]: случайный микс  L/R: стр." },
+
+    [LOCALE_MENU_DOWNLOADS]     = { "Downloads", "Скачанные" },
+    [LOCALE_SCREEN_DOWNLOADS]   = { "Downloads (Offline)", "Скачанные (Офлайн)" },
+    [LOCALE_DOWNLOADS_HINT]     = { "X: play  []: shuffle  /\\: delete", "X: играть  []: перемешать  /\\: удалить" },
+    [LOCALE_DOWNLOADS_EMPTY]    = { "No cached tracks yet", "Скачанных треков пока нет" },
+
+    [LOCALE_MENU_ABOUT]         = { "Authors", "Авторы" },
+    [LOCALE_SCREEN_ABOUT]       = { "Authors", "Авторы" },
+    [LOCALE_ABOUT_MOD_ROLE]     = { "Development & LYUDSKOE", "Разработка и мод ЛЮДСКОЕ" },
+    [LOCALE_ABOUT_MOD_DESC1]    = { "", "" },
+    [LOCALE_ABOUT_MOD_DESC2]    = { "", "" },
+    [LOCALE_ABOUT_ORIG_ROLE]    = { "Project creator", "Создатель проекта" },
+    [LOCALE_ABOUT_ORIG_DESC1]   = { "", "" },
+    [LOCALE_ABOUT_ORIG_DESC2]   = { "", "" },
 };
 
 static LocaleLang s_current_lang = LOCALE_LANG_EN;

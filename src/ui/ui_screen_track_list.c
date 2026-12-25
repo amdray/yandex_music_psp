@@ -1,6 +1,7 @@
 #include "ui/ui_screen_track_list.h"
 #include "ui/ui_draw.h"
 #include "ui/ui_common.h"
+#include "ui/ui_icon_atlas.h"
 #include "ui/ui_screens.h"
 #include "services/locale.h"
 #include "services/cover_manager.h"
@@ -10,6 +11,7 @@
 #include "services/token_loader.h"
 #include "services/playback_controller.h"
 #include "services/playback_queue.h"
+#include "services/ym_uncensored.h"
 #include "core/logger.h"
 #include "app/app_state.h"
 #include "fonts/text.h"
@@ -322,7 +324,10 @@ void ui_screen_track_list_render(const AppState *state)
                 }
             }
             
-            // First line: artist - title, with the edition/version de-emphasized.
+            // First line: optional uncensored icon + artist - title, with version de-emphasized.
+            int unc = ym_uncensored_enabled() && ym_uncensored_has_track(track->id);
+            float title_x = text_x;
+            float title_max_w = text_max_w;
             u32 line1_color = !track->available ? UI_COLOR_INACTIVE :
                               (i == selected_index
                                    ? UI_COLOR_PRIMARY : UI_COLOR_ACTIVE);
@@ -330,18 +335,22 @@ void ui_screen_track_list_render(const AppState *state)
                                 (i == selected_index
                                      ? UI_COLOR_ACTIVE : UI_COLOR_INACTIVE);
             char line1[512];  // 96 + 160 + 64 + separators
+            if (unc && ui_icon_atlas_draw("in_lyud", (int)text_x, (int)y,
+                                          UI_COLOR_ACCENT) == 0) {
+                title_x = text_x + 17.0f;
+                title_max_w = text_max_w - 17.0f;
+            }
             if (track->artist[0]) {
                 snprintf(line1, sizeof(line1), "%s - %s", track->artist, track->title);
             } else {
                 strncpy(line1, track->title, sizeof(line1) - 1);
                 line1[sizeof(line1) - 1] = '\0';
             }
-            // logLine("ui: render track %d: artist='%s' title='%s' line1='%s'\n", i, track->artist, track->title, line1);
-            text_render_clipped(text_x, y, line1, line1_color, text_max_w);
+            text_render_clipped(title_x, y, line1, line1_color, title_max_w);
             if (track->version[0]) {
                 float line1_w = text_measure_width(line1);
-                float ver_x = text_x + line1_w + text_measure_width(" ");
-                float ver_w = text_max_w - (line1_w + text_measure_width(" "));
+                float ver_x = title_x + line1_w + text_measure_width(" ");
+                float ver_w = title_max_w - (line1_w + text_measure_width(" "));
                 if (ver_w > 0.0f) {
                     text_render_clipped(ver_x, y, track->version, version_color, ver_w);
                 }
@@ -353,7 +362,7 @@ void ui_screen_track_list_render(const AppState *state)
                 continue;
             }
 
-            // Second line: year %space% duration %space% genre %space% [E] explicit
+            // Second line: year %space% duration %space% genre + [E] icon
             char line2[256];
             int parts = 0;
             
@@ -383,15 +392,14 @@ void ui_screen_track_list_render(const AppState *state)
                 parts++;
             }
             
-            // Explicit
-            if (track->explicit_content) {
-                if (parts > 0) {
-                    strncat(line2, " ", sizeof(line2) - strlen(line2) - 1);
-                }
-                strncat(line2, locale_get(LOCALE_TRACK_EXPLICIT), sizeof(line2) - strlen(line2) - 1);
-            }
-            
             ui_draw_text(text_x, y + 16.0f, line2, UI_COLOR_INACTIVE);
+            if (track->explicit_content) {
+                float ex_x = text_x + text_measure_width(line2) + (line2[0] ? 5.0f : 0.0f);
+                if (ex_x + 14.0f <= 476.0f) {
+                    ui_icon_atlas_draw("in_explicit", (int)ex_x, (int)(y + 15.0f),
+                                       i == selected_index ? UI_COLOR_ACTIVE : UI_COLOR_INACTIVE);
+                }
+            }
         }
     }
     

@@ -47,6 +47,64 @@ void ym_mp3_close(void)
     }
 }
 
+/* Skip leading ID3v2 tag(s) (which can embed large cover art >16 KB and cause
+ * sceMp3Init to fail with 0x80671302) and align to the first MPEG Layer III sync. */
+static int64_t mp3_find_stream_start(AudioReader *reader, int64_t content_length)
+{
+    int64_t pos = 0;
+    int tag_iter;
+    unsigned char scan[512];
+    int64_t scan_limit;
+
+    for (tag_iter = 0; tag_iter < 4; tag_iter++) {
+        unsigned char hdr[10];
+        int got = audio_reader_read_at(reader, pos, hdr, 10);
+        if (got < 10) return pos;
+        if (hdr[0] == 'I' && hdr[1] == 'D' && hdr[2] == '3' &&
+            ((hdr[6] | hdr[7] | hdr[8] | hdr[9]) & 0x80u) == 0) {
+            int64_t tag_size = ((int64_t)(hdr[6] & 0x7Fu) << 21) |
+                               ((int64_t)(hdr[7] & 0x7Fu) << 14) |
+                               ((int64_t)(hdr[8] & 0x7Fu) << 7)  |
+                               ((int64_t)(hdr[9] & 0x7Fu));
+            int64_t next = pos + 10 + tag_size + ((hdr[5] & 0x10u) ? 10 : 0);
+            if (next > pos && (content_length <= 0 || next < content_length - 16)) {
+                pos = next;
+                continue;
+            }
+        }
+        break;
+    }
+
+    {
+        int64_t tag_end = pos;
+        scan_limit = pos + 4096;
+        if (content_length > 0 && scan_limit > content_length) {
+            scan_limit = content_length;
+        }
+        while (pos < scan_limit) {
+            int want = (int)(scan_limit - pos);
+            int got;
+            int i;
+            if (want > (int)sizeof(scan)) want = (int)sizeof(scan);
+            got = audio_reader_read_at(reader, pos, scan, want);
+            if (got < 4) break;
+            for (i = 0; i + 3 < got; i++) {
+                if (scan[i] == 0xFF &&
+                    (scan[i + 1] & 0xE0u) == 0xE0u &&
+                    (scan[i + 1] & 0x18u) != 0x08u &&
+                    (scan[i + 1] & 0x06u) == 0x02u &&
+                    (scan[i + 2] & 0xF0u) != 0xF0u &&
+                    (scan[i + 2] & 0x0Cu) != 0x0Cu) {
+                    return pos + i;
+                }
+            }
+            if (got < want) break;
+            pos += got - 3;
+        }
+        return tag_end;
+    }
+}
+
 static int mp3_reserve(int64_t start)
 {
     SceMp3InitArg arg;
@@ -97,15 +155,22 @@ static int mp3_format(YmMp3Format *format)
 int ym_mp3_open(AudioReader *reader, YmMp3Format *format)
 {
     int rc;
+    int64_t stream_start;
     const AudioSourceSnapshot *source = audio_reader_source(reader);
     if (!source || !format) return YM_MP3_ERR_SOURCE;
     s_source = source;
     s_reader = reader;
-    s_input_end = 0;
-    rc = mp3_reserve(0);
+    stream_start = mp3_find_stream_start(reader, source->content_length);
+    if (stream_start > 0) {
+        logLine("ap: mp3 skipped ID3/padding track_id='%s' start=%lld\n",
+                source->track_id, (long long)stream_start);
+    }
+    s_input_end = stream_start;
+    rc = mp3_reserve(stream_start);
     if (rc < 0) return rc;
-    logLine("ap: sceMp3ReserveMp3Handle ok track_id='%s' handle=%d stream_end=%d\n",
+    logLine("ap: sceMp3ReserveMp3Handle ok track_id='%s' handle=%d stream_start=%lld stream_end=%d\n",
             source->track_id, s_handle,
+            (long long)stream_start,
             (int)source->content_length);
     rc = mp3_feed();
     if (rc <= 0) return rc < 0 ? rc : YM_MP3_ERR_SOURCE;

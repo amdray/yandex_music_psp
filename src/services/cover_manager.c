@@ -4,6 +4,7 @@
 #include <pspgu.h>
 #include <pspthreadman.h>
 #include <psptypes.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -21,8 +22,19 @@
 #include "services/net_tls.h"
 #include "services/resource_policy.h"
 
-#define LOAD_QUEUE_SIZE 32
-#define PENDING_UPLOADS_SIZE 32
+#define LOAD_QUEUE_SIZE 16
+#define PENDING_UPLOADS_SIZE 16
+#define THUMB_CACHE_MAX_ENTRIES 24
+#define THUMB_DOWNLOAD_MAX_BYTES (24 * 1024)
+#define FAILED_CACHE_SIZE 16
+#define FAILED_RETRY_TTL_US (30000000ULL)
+
+typedef struct {
+    CoverEntityType entity_type;
+    int entity_id;
+    char cover_size[16];
+    u64 failed_us;
+} FailedCoverEntry;
 
 typedef enum {
     LOAD_QUEUE_FREE = 0,
@@ -54,6 +66,8 @@ static CoverHttpClient s_cover_http;
 static CoverCache *s_cache = NULL;
 static LoadRequest s_load_queue[LOAD_QUEUE_SIZE];
 static PendingUpload s_pending_uploads[PENDING_UPLOADS_SIZE];
+static FailedCoverEntry s_failed_cache[FAILED_CACHE_SIZE];
+static int s_failed_next = 0;
 static SceLwMutexWorkarea s_queue_mutex;
 static int s_queue_mutex_initialized = 0;
 static SceLwMutexWorkarea s_pending_mutex;
@@ -135,6 +149,106 @@ static void close_cover_connection_if_batch_complete(void)
     }
 }
 
+static int failed_cache_contains(CoverEntityType entity_type, int entity_id, const char *size)
+{
+    u64 now = sceKernelGetSystemTimeWide();
+    int hit = 0;
+    queue_lock();
+    for (int i = 0; i < FAILED_CACHE_SIZE; i++) {
+        if (s_failed_cache[i].entity_id == entity_id &&
+            s_failed_cache[i].entity_type == entity_type &&
+            strcmp(s_failed_cache[i].cover_size, size) == 0) {
+            if (now >= s_failed_cache[i].failed_us &&
+                (now - s_failed_cache[i].failed_us) < FAILED_RETRY_TTL_US) {
+                hit = 1;
+            }
+            break;
+        }
+    }
+    queue_unlock();
+    return hit;
+}
+
+static void failed_cache_record(CoverEntityType entity_type, int entity_id, const char *size)
+{
+    u64 now = sceKernelGetSystemTimeWide();
+    queue_lock();
+    for (int i = 0; i < FAILED_CACHE_SIZE; i++) {
+        if (s_failed_cache[i].entity_id == entity_id &&
+            s_failed_cache[i].entity_type == entity_type &&
+            strcmp(s_failed_cache[i].cover_size, size) == 0) {
+            s_failed_cache[i].failed_us = now;
+            queue_unlock();
+            return;
+        }
+    }
+    {
+        int idx = s_failed_next % FAILED_CACHE_SIZE;
+        s_failed_next++;
+        s_failed_cache[idx].entity_type = entity_type;
+        s_failed_cache[idx].entity_id = entity_id;
+        snprintf(s_failed_cache[idx].cover_size, sizeof(s_failed_cache[idx].cover_size), "%s", size);
+        s_failed_cache[idx].failed_us = now;
+    }
+    queue_unlock();
+}
+
+/* Shrink oversized thumbnails (e.g. if CDN returns 50x50 for 30x30) to 30x30
+ * so every cached list thumbnail stays at 4 KB RAM and draws 1:1 without crop. */
+static void downscale_thumbnail_if_needed(void **io_rgba, int *io_w, int *io_h, int *io_stride)
+{
+    const int dst_w = 30;
+    const int dst_h = 30;
+    const int dst_aligned_w = 32;
+    const int dst_aligned_h = 32;
+    const int dst_stride = dst_aligned_w * 4;
+    int src_w = *io_w;
+    int src_h = *io_h;
+    int src_stride = *io_stride;
+    const u8 *src = (const u8 *)(*io_rgba);
+    u8 *dst;
+
+    if (!src || (src_w <= dst_w && src_h <= dst_h)) return;
+    dst = (u8 *)memalign(16, (size_t)dst_stride * (size_t)dst_aligned_h);
+    if (!dst) return;
+    memset(dst, 0, (size_t)dst_stride * (size_t)dst_aligned_h);
+
+    for (int y = 0; y < dst_h; y++) {
+        int y0 = (y * src_h) / dst_h;
+        int y1 = ((y + 1) * src_h) / dst_h;
+        if (y1 <= y0) y1 = y0 + 1;
+        if (y1 > src_h) y1 = src_h;
+        for (int x = 0; x < dst_w; x++) {
+            int x0 = (x * src_w) / dst_w;
+            int x1 = ((x + 1) * src_w) / dst_w;
+            if (x1 <= x0) x1 = x0 + 1;
+            if (x1 > src_w) x1 = src_w;
+            unsigned int r = 0, g = 0, b = 0, a = 0, cnt = 0;
+            for (int sy = y0; sy < y1; sy++) {
+                const u8 *row = src + (size_t)sy * (size_t)src_stride;
+                for (int sx = x0; sx < x1; sx++) {
+                    const u8 *px = row + (size_t)sx * 4;
+                    r += px[0]; g += px[1]; b += px[2]; a += px[3];
+                    cnt++;
+                }
+            }
+            if (cnt > 0) {
+                u8 *out = dst + (size_t)y * (size_t)dst_stride + (size_t)x * 4;
+                out[0] = (u8)(r / cnt);
+                out[1] = (u8)(g / cnt);
+                out[2] = (u8)(b / cnt);
+                out[3] = (u8)(a / cnt);
+            }
+        }
+    }
+
+    image_free_rgba8888(*io_rgba);
+    *io_rgba = dst;
+    *io_w = dst_w;
+    *io_h = dst_h;
+    *io_stride = dst_stride;
+}
+
 static int worker_thread(SceSize args __attribute__((unused)), void *argp __attribute__((unused)))
 {
     logLine("cover_manager: worker thread started\n");
@@ -199,93 +313,125 @@ static int worker_thread(SceSize args __attribute__((unused)), void *argp __attr
         const char *entity_type_str = (entity_type == COVER_ENTITY_PLAYLIST) ? "playlist"
                                     : (entity_type == COVER_ENTITY_ARTIST)   ? "artist"
                                                                               : "album";
-        logLine("cover_manager: worker processing %s id=%d priority=%d\n",
-                entity_type_str, entity_id, best_priority);
-
-        // Calibrated from current cover cache path format:
-        // example "data/cache/covers/a2147483647_200x200" = 37 chars (theoretical max entity_id).
-        // Real 2026-04-03 snapshot of data/cache/covers only had 30x30 entries (max 33 chars);
-        // no 200x200 files existed yet to sample, hence the theoretical-max reasoning above.
-        // 64 is enough for the current entity-id and size contract.
-        char temp_file_rel[64];
         const char *size = cover_size_local[0] ? cover_size_local : "30x30";
-        if (cover_storage_build_path(entity_type, entity_id, size,
-                                     temp_file_rel, sizeof(temp_file_rel)) != 0) {
-            logLine("cover_manager: invalid cache path id=%d\n", entity_id);
-            queue_release(queue_slot);
-            close_cover_connection_if_batch_complete();
-            continue;
-        }
+        int is_ram_thumb = (strcmp(size, "30x30") == 0);
 
-        // Check if file already exists (was downloaded previously but not in cache)
-        int stored = cover_storage_contains(temp_file_rel);
-        if (stored < 0) {
-            logLine("cover_manager: cache access failed id=%d\n", entity_id);
-            queue_release(queue_slot);
-            close_cover_connection_if_batch_complete();
-            continue;
-        }
-        int need_download = stored == 0;
-        if (!need_download) {
-            logLine("cover_manager: worker file exists, skipping download %s id=%d\n", 
-                    entity_type_str, entity_id);
-        }
+        if (is_ram_thumb) {
+            /* Ultra-lightweight RAM-only path for 30x30 list thumbnails:
+             * zero Memory Stick writes, zero cache file accumulation, ~4 KB decoded RAM. */
+            unsigned char *thumb_buf;
+            int thumb_len = 0;
+            int dl_rc;
+            int dec_rc;
 
-        /* If playback fetch is in progress, re-queue this item and block
-         * on the semaphore until cover_manager_resume_network() wakes us. */
-        if (need_download && __sync_fetch_and_add(&s_network_pause_count, 0) > 0) {
-            logLine("cover_manager: network paused, re-queuing %s id=%d\n",
-                    entity_type_str, entity_id);
-            queue_lock();
-            s_load_queue[queue_slot].state = LOAD_QUEUE_QUEUED;
-            queue_unlock();
-            cover_http_client_shutdown(&s_cover_http);
-            continue;  /* go back to sceKernelWaitSema at top of loop */
-        }
+            if (__sync_fetch_and_add(&s_network_pause_count, 0) > 0) {
+                queue_lock();
+                s_load_queue[queue_slot].state = LOAD_QUEUE_QUEUED;
+                queue_unlock();
+                cover_http_client_shutdown(&s_cover_http);
+                continue;
+            }
 
-        // Download to file if needed (persistent keep-alive connection to avatars.yandex.net)
-        if (need_download) {
-            u64 t_dl0 = sceKernelGetSystemTimeWide();
-            net_tls_cancel_bind(&s_cancel_requested);
-            int dl_rc = cover_http_client_download(&s_cover_http, cover_uri, temp_file_rel);
-            if (dl_rc != 0) fs_remove(temp_file_rel);
-            net_tls_cancel_unbind();
-            u64 t_dl1 = sceKernelGetSystemTimeWide();
-            logLine("cover_manager: download took %u us rc=%d\n", (unsigned)(t_dl1 - t_dl0), dl_rc);
-            if (dl_rc != 0) {
-                logLine("cover_manager: worker download failed %s id=%d\n", entity_type_str, entity_id);
+            thumb_buf = (unsigned char *)malloc(THUMB_DOWNLOAD_MAX_BYTES);
+            if (!thumb_buf) {
                 queue_release(queue_slot);
                 close_cover_connection_if_batch_complete();
                 continue;
             }
-        }
 
-        // Check if shutdown requested after download (can take 6+ seconds)
-        if (!s_worker_running) {
-            logLine("cover_manager: worker shutdown requested after download\n");
-            queue_release(queue_slot);
-            break;
-        }
+            net_tls_cancel_bind(&s_cancel_requested);
+            dl_rc = cover_http_client_download_mem(&s_cover_http, cover_uri,
+                                                   thumb_buf, THUMB_DOWNLOAD_MAX_BYTES,
+                                                   &thumb_len);
+            net_tls_cancel_unbind();
 
-        // Decode to RAM (format detected by signature in image_load_rgba8888)
-        u64 t_dec0 = sceKernelGetSystemTimeWide();
-        int dec_rc = image_load_rgba8888(temp_file_rel, &rgba_data, &w, &h, &stride_bytes);
-        if (dec_rc == IMAGE_ERR_INVALID_DATA) fs_remove(temp_file_rel);
-        u64 t_dec1 = sceKernelGetSystemTimeWide();
-        logLine("cover_manager: decode took %u us rc=%d\n", (unsigned)(t_dec1 - t_dec0), dec_rc);
-        if (dec_rc != IMAGE_OK) {
-            logLine("cover_manager: worker decode failed %s id=%d\n", entity_type_str, entity_id);
-            queue_release(queue_slot);
-            close_cover_connection_if_batch_complete();
-            continue;
-        }
+            if (!s_worker_running) {
+                free(thumb_buf);
+                queue_release(queue_slot);
+                break;
+            }
+            if (dl_rc != 0 || thumb_len < 8) {
+                free(thumb_buf);
+                failed_cache_record(entity_type, entity_id, size);
+                queue_release(queue_slot);
+                close_cover_connection_if_batch_complete();
+                continue;
+            }
 
-        // Check if shutdown requested after decode (can take ~100ms for large images)
-        if (!s_worker_running) {
-            logLine("cover_manager: worker shutdown requested after decode\n");
-            image_free_rgba8888(rgba_data);
-            queue_release(queue_slot);
-            break;
+            dec_rc = image_load_rgba8888_memory(thumb_buf, (size_t)thumb_len,
+                                                &rgba_data, &w, &h, &stride_bytes);
+            free(thumb_buf);
+            if (dec_rc != IMAGE_OK) {
+                failed_cache_record(entity_type, entity_id, size);
+                queue_release(queue_slot);
+                close_cover_connection_if_batch_complete();
+                continue;
+            }
+            downscale_thumbnail_if_needed(&rgba_data, &w, &h, &stride_bytes);
+            if (!s_worker_running) {
+                image_free_rgba8888(rgba_data);
+                queue_release(queue_slot);
+                break;
+            }
+        } else {
+            char temp_file_rel[64];
+            if (cover_storage_build_path(entity_type, entity_id, size,
+                                         temp_file_rel, sizeof(temp_file_rel)) != 0) {
+                logLine("cover_manager: invalid cache path id=%d\n", entity_id);
+                queue_release(queue_slot);
+                close_cover_connection_if_batch_complete();
+                continue;
+            }
+
+            int stored = cover_storage_contains(temp_file_rel);
+            if (stored < 0) {
+                logLine("cover_manager: cache access failed id=%d\n", entity_id);
+                queue_release(queue_slot);
+                close_cover_connection_if_batch_complete();
+                continue;
+            }
+            int need_download = stored == 0;
+
+            if (need_download && __sync_fetch_and_add(&s_network_pause_count, 0) > 0) {
+                queue_lock();
+                s_load_queue[queue_slot].state = LOAD_QUEUE_QUEUED;
+                queue_unlock();
+                cover_http_client_shutdown(&s_cover_http);
+                continue;
+            }
+
+            if (need_download) {
+                net_tls_cancel_bind(&s_cancel_requested);
+                int dl_rc = cover_http_client_download(&s_cover_http, cover_uri, temp_file_rel);
+                if (dl_rc != 0) fs_remove(temp_file_rel);
+                net_tls_cancel_unbind();
+                if (dl_rc != 0) {
+                    failed_cache_record(entity_type, entity_id, size);
+                    queue_release(queue_slot);
+                    close_cover_connection_if_batch_complete();
+                    continue;
+                }
+            }
+
+            if (!s_worker_running) {
+                queue_release(queue_slot);
+                break;
+            }
+
+            int dec_rc = image_load_rgba8888(temp_file_rel, &rgba_data, &w, &h, &stride_bytes);
+            if (dec_rc == IMAGE_ERR_INVALID_DATA) fs_remove(temp_file_rel);
+            if (dec_rc != IMAGE_OK) {
+                failed_cache_record(entity_type, entity_id, size);
+                queue_release(queue_slot);
+                close_cover_connection_if_batch_complete();
+                continue;
+            }
+
+            if (!s_worker_running) {
+                image_free_rgba8888(rgba_data);
+                queue_release(queue_slot);
+                break;
+            }
         }
 
         // Add to pending queue
@@ -404,8 +550,10 @@ int cover_manager_init(void)
     int rc;
     cover_http_client_init(&s_cover_http);
     s_cache = NULL;
-    cover_cache_init(&s_cache, 50);
+    cover_cache_init(&s_cache, THUMB_CACHE_MAX_ENTRIES);
     if (!s_cache) return -1;
+    memset(s_failed_cache, 0, sizeof(s_failed_cache));
+    s_failed_next = 0;
     s_browsing_active = 1;
 
     if (sceKernelCreateLwMutex(&s_queue_mutex, "cover_queue", 0, 0, NULL) < 0)
@@ -577,6 +725,9 @@ void cover_manager_request_cover(CoverEntityType entity_type, int entity_id,
     if (cover_cache_get(s_cache, entity_type, entity_id, size)) {
         return;
     }
+    if (failed_cache_contains(entity_type, entity_id, size)) {
+        return;
+    }
 
     // Observed server URLs fit within 100 bytes; reject any result beyond this 256-byte buffer.
     char processed_uri[256];
@@ -594,15 +745,13 @@ void cover_manager_request_cover(CoverEntityType entity_type, int entity_id,
             s_load_queue[i].entity_id == entity_id &&
             strcmp(s_load_queue[i].cover_size[0] ? s_load_queue[i].cover_size : "30x30",
                    size) == 0) {
+            if (priority < s_load_queue[i].priority) {
+                s_load_queue[i].priority = priority;
+            }
             queue_unlock();
             return;  // Already queued
         }
     }
-    
-    // Log only when actually adding new request
-    const char *type_str = (entity_type == COVER_ENTITY_PLAYLIST) ? "playlist" : "album";
-    logLine("cover_manager: requesting cover %s id=%d uri=%s priority=%d size=%s\n", 
-            type_str, entity_id, processed_uri, priority, size);
 
     int slot = -1;
     for (int i = 0; i < LOAD_QUEUE_SIZE; i++) {
@@ -611,8 +760,21 @@ void cover_manager_request_cover(CoverEntityType entity_type, int entity_id,
             break;
         }
     }
+    /* When scrolling fast, replace an oldest lower-priority queued slot so visible covers win. */
+    if (slot < 0 && priority == COVER_PRIORITY_VISIBLE) {
+        u32 oldest = 0xFFFFFFFF;
+        for (int i = 0; i < LOAD_QUEUE_SIZE; i++) {
+            if (s_load_queue[i].state == LOAD_QUEUE_QUEUED &&
+                s_load_queue[i].priority > COVER_PRIORITY_VISIBLE &&
+                s_load_queue[i].request_tick < oldest) {
+                oldest = s_load_queue[i].request_tick;
+                slot = i;
+            }
+        }
+    }
 
     if (slot >= 0) {
+        int was_free = (s_load_queue[slot].state == LOAD_QUEUE_FREE);
         s_current_tick++;
         s_load_queue[slot].entity_type = entity_type;
         s_load_queue[slot].entity_id = entity_id;
@@ -632,7 +794,7 @@ void cover_manager_request_cover(CoverEntityType entity_type, int entity_id,
         s_load_queue[slot].request_tick = s_current_tick;
         s_load_queue[slot].state = LOAD_QUEUE_QUEUED;
 
-        if (s_worker_sema >= 0 && s_browsing_active) {
+        if (was_free && s_worker_sema >= 0 && s_browsing_active) {
             sceKernelSignalSema(s_worker_sema, 1);
         }
     }

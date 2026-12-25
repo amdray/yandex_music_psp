@@ -23,6 +23,8 @@ static const HelpRow s_help_rows[] = {
     { NULL,     "b_square",    NULL,           LOCALE_HELP_SHUFFLE },
     { NULL,     "b_triangle",  NULL,           LOCALE_HELP_LIKE },
     { NULL,     "in_left_key", "in_right_key", LOCALE_HELP_SEEK },
+    { NULL,     "b_cross",     NULL,           LOCALE_HELP_LYRICS },
+    { "L",      NULL,          NULL,           LOCALE_HELP_WAVES },
     { NULL,     "in_music",    NULL,           LOCALE_HELP_NOTE },
 };
 

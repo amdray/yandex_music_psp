@@ -33,8 +33,13 @@ OBJS = src/main.o \
        src/ui/ui_idle.o \
        src/ui/ui_theme.o \
        src/ui/ui_screen_help.o \
+       src/ui/ui_screen_about.o \
        src/ui/ui_screen_memory.o \
        src/ui/ui_screen_eq.o \
+       src/ui/ui_screen_discover.o \
+       src/ui/ui_screen_waves.o \
+       src/ui/ui_screen_lyudskoe.o \
+       src/ui/ui_screen_downloads.o \
        src/hal/hal_input.o \
        src/hal/hal_gpu.o \
        src/core/fs.o \
@@ -87,6 +92,9 @@ OBJS = src/main.o \
        src/services/system_status.o \
        src/services/kubridge_call_stub.o \
        src/services/ym_api_download.o \
+       src/services/ym_uncensored.o \
+       src/services/ym_lyrics.o \
+       src/services/ym_api_discover.o \
        src/services/ym_flac.o \
        src/services/ym_aac.o \
        src/services/ym_mp3.o \

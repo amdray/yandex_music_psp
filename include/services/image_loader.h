@@ -2,6 +2,7 @@
 #define YM_SERVICES_IMAGE_LOADER_H
 
 #include <psptypes.h>
+#include <stddef.h>
 
 typedef enum {
     IMAGE_OK = 0,
@@ -18,6 +19,8 @@ typedef enum {
  * decoder failure and does not establish that the file is corrupt. */
 int image_load_rgba8888(const char *path, void **out_data,
                         int *out_w, int *out_h, int *out_stride_bytes);
+int image_load_rgba8888_memory(const void *buf, size_t size, void **out_data,
+                               int *out_w, int *out_h, int *out_stride_bytes);
 void image_free_rgba8888(void *data);
 
 #endif

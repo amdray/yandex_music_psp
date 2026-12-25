@@ -71,11 +71,13 @@ typedef struct {
     int         payload_size;   // размер payload; <0 => strlen(payload)
     int         initial_buffer; // только http_request; <=0 => HTTP_TLS_BUFFER_MEDIUM
     int         identity_encoding; // отправить Accept-Encoding: identity
+    int         accept_gzip;    // отправить Accept-Encoding: gzip и распаковать (http_request)
     int         range_enabled;  // только GET/http_stream; отправить Range
     int         range_start;    // абсолютное начало Range: bytes=<offset>-
     int         range_total;    // ожидаемый полный размер объекта для строгой проверки 206
     const char *extra_headers;  // сырые строки "Name: value\r\n" (или NULL)
     const char *user_agent;     // NULL => "PSP"
+    const char *client_header;  // NULL => default Yandex desktop client
     int         no_client_header; // не слать X-Yandex-Music-Client (чужие хосты)
     HttpCookieJar *cookie_jar;  // только http_request: Cookie + приём Set-Cookie
 } HttpRequest;

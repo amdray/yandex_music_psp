@@ -24,6 +24,8 @@
 #include "services/cover_manager.h"
 #include "services/eq.h"
 #include "services/download_settings.h"
+#include "services/ym_uncensored.h"
+#include "services/ym_lyrics.h"
 #include "services/screen_idle.h"
 #include "services/cpu_clock.h"
 #include "services/system_status.h"
@@ -253,6 +255,8 @@ int main(int argc, char *argv[])
     eq_init();
 
     LOG_INIT();
+    ym_uncensored_init();
+    ym_lyrics_init();
     if (cpu_clock_init() < 0) {
         goto cleanup;
     }
@@ -418,6 +422,7 @@ int main(int argc, char *argv[])
         }
         playback_controller_service();
         wave_service(app_state_get_current(&s_app_state) == SCREEN_NOW_PLAYING);
+        ym_uncensored_maybe_start_sync();
 
         if (last_heap_log_us == 0 || now_us - last_heap_log_us >= 120000000ULL) {
             log_heap_state("periodic");
@@ -487,6 +492,8 @@ cleanup:
         /* ui_screens_shutdown is join-only. Whether every join succeeds or not,
          * no application/network destructor runs in this process. */
         int profile_quiesced = ui_screens_shutdown() == 0;
+        ym_lyrics_shutdown();
+        ym_uncensored_shutdown();
         if (profile_quiesced) {
             int profile_rc = io_profile_save();
             logLine("io_profile: save rc=%d path=data/io_profile.bin\n", profile_rc);
@@ -514,6 +521,8 @@ cleanup:
     if (hal_gpu_ready) {
         hal_gpu_shutdown();
     }
+    ym_lyrics_shutdown();
+    ym_uncensored_shutdown();
     logLine("app: shutdown\n");
     LOG_FLUSH();
     fs_flush_deferred();

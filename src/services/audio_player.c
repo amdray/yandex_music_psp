@@ -109,6 +109,7 @@ static void set_track_snapshot(const TrackEntry *track)
     s_status.channels = 0;
     s_status.bitrate_kbps = 0;
     s_status.bits_per_sample = 0;
+    s_status.is_uncensored = 0;
     s_status.codec[0] = '\0';
 
     if (track) {
@@ -141,7 +142,7 @@ static void set_bitrate_snapshot(int bitrate_kbps)
     }
 }
 
-static void set_codec_snapshot(const char *codec)
+static void set_codec_snapshot(const char *codec, int is_uncensored)
 {
     if (s_mutex_initialized) {
         sceKernelLockLwMutex(&s_status_mutex, 1, NULL);
@@ -150,9 +151,17 @@ static void set_codec_snapshot(const char *codec)
         strncpy(s_status.codec, codec, sizeof(s_status.codec) - 1);
     }
     s_status.codec[sizeof(s_status.codec) - 1] = '\0';
+    s_status.is_uncensored = is_uncensored ? 1 : 0;
     if (s_mutex_initialized) {
         sceKernelUnlockLwMutex(&s_status_mutex, 1);
     }
+}
+
+static int ap_src_rate_supported(int rate)
+{
+    return rate == 44100 || rate == 48000 || rate == 32000 ||
+           rate == 24000 || rate == 22050 || rate == 16000 ||
+           rate == 12000 || rate == 11025 || rate == 8000;
 }
 
 static void set_format_snapshot(int sample_rate, int channels, int bits_per_sample)
@@ -683,7 +692,7 @@ static int audio_player_worker(SceSize args, void *argp)
         decoder = DECODE_AAC;
         codec = "aac";
     }
-    set_codec_snapshot(codec);
+    set_codec_snapshot(codec, source.is_uncensored);
     if (!s_backend_ready) {
         error_code = s_backend_error != 0 ? s_backend_error : AUDIO_PLAYER_ERR_SOURCE;
         goto cleanup;
@@ -697,8 +706,8 @@ static int audio_player_worker(SceSize args, void *argp)
             error_code = AUDIO_PLAYER_ERR_SOURCE;
             goto cleanup;
         }
-        if (ym_flac_format(flac, &fmt) != 0 || fmt.sample_rate != 44100 ||
-            fmt.channels != 2 || fmt.bits_per_sample < 16 || fmt.bits_per_sample > 32) {
+        if (ym_flac_format(flac, &fmt) != 0 || !ap_src_rate_supported(fmt.sample_rate) ||
+            fmt.channels != 2 || fmt.bits_per_sample < 8 || fmt.bits_per_sample > 32) {
             logLine("ap: flac format rejected track_id='%s' %d/%d/%d\n",
                     track.id, fmt.sample_rate, fmt.channels, fmt.bits_per_sample);
             error_code = AUDIO_PLAYER_ERR_SOURCE;

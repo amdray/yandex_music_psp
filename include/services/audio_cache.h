@@ -32,6 +32,7 @@ typedef struct {
     int             from_disk_cache;
     int             complete;
     int             progressive;
+    int             is_uncensored;
     int             source_ref_count;
     int             error_code;
 } AudioCacheStatus;
@@ -45,6 +46,7 @@ typedef struct {
     int             bitrate_kbps;
     int             complete;
     int             progressive;
+    int             is_uncensored;
     int             error_code;
 } AudioSourceSnapshot;
 
